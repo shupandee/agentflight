@@ -82,7 +82,7 @@ _SPAN_ID = re.compile(r"^[0-9a-f]{16}$")
 def _as_id(value: Any, pattern: re.Pattern[str]) -> str | None:
     """A trace/span id attribute if it is a well-formed hex id; else None (never an error:
     senders other than the SDK may put anything there)."""
-    return value if isinstance(value, str) and pattern.match(value) else None
+    return value if isinstance(value, str) and pattern.fullmatch(value) else None
 
 
 def extract_columns(kind: str, attributes: dict[str, Any]) -> dict[str, Any]:

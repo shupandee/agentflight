@@ -658,14 +658,14 @@ def _parent_link(
                 out[A.RUN_PARENT_SPAN_ID] = format(context.span_id, "016x")
             return out
         run_id = parent_run_id.run_id if isinstance(parent_run_id, RunHandle) else parent_run_id
-        if not isinstance(run_id, str) or not _RUN_ID.match(run_id):
+        if not isinstance(run_id, str) or not _RUN_ID.fullmatch(run_id):
             logger.warning(
                 "agentflight: parent_run_id %r is not a 32-char hex run id (ignored)", run_id
             )
             return {}
         out = {A.RUN_PARENT_RUN_ID: run_id}
         if parent_span_id is not None:
-            if isinstance(parent_span_id, str) and _SPAN_ID.match(parent_span_id):
+            if isinstance(parent_span_id, str) and _SPAN_ID.fullmatch(parent_span_id):
                 out[A.RUN_PARENT_SPAN_ID] = parent_span_id
             else:
                 logger.warning(

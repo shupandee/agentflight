@@ -1144,8 +1144,9 @@ error.
   written to the file (after any export-time redaction), as canonical JSON: sorted keys,
   and every integral float written as an integer (`2.0` as `2`, `1e20` as
   `100000000000000000000`, `-0.0` as `0`; NaN and Infinity are refused). It leaves out
-  `last_seen_ns` and the three import provenance attributes (`agentflight.import.bundle_id`,
-  `imported_at_ns`, `original_run_id`; no other). So it is the same whether the
+  `last_seen_ns` and the five import provenance attributes (`agentflight.import.bundle_id`,
+  `imported_at_ns`, `original_run_id`, `original_parent_run_id`,
+  `original_replay_source_run`; no other). So it is the same whether the
   run is stored in SQLite or Postgres. (Postgres keeps JSON numbers as exact decimals, so
   a very large float, say `1e20`, comes back as the integer `100000000000000000000`
   after a move between the two; the value is equal and the hash is the same.) The
@@ -1246,8 +1247,11 @@ report comes back as JSON: `200` when every run is stored, `409` when some run i
 - **Same run id already stored** (`--on-conflict`, `on_conflict=`):
   - `skip-identical` (default): identical content is `unchanged`; different content is a
     `conflict`, not written, with both hashes and each side's status, `last_seen_ns` and
-    event count in the reason (usually a run exported while still running). Nothing
-    picks a "newer" copy for you.
+    event count in the reason (usually a run exported while still running). Over HTTP
+    those details are only for a key that also has `read`; an import-only key gets the
+    reason `stored with different content`, and a span-id refusal says "another run"
+    instead of naming it (the CLI, which works on the database, always gets the details).
+    Nothing picks a "newer" copy for you.
   - `replace`: the bundle's copy replaces the stored run, in one transaction.
   - `remap`: every run of the bundle gets a new id, and links between them (parent run,
     replay source) are rewritten. The new id is deterministic, keyed on the run's id and
@@ -1257,20 +1261,33 @@ report comes back as JSON: `200` when every run is stored, `409` when some run i
     it is one copy (the second import is `unchanged`). A run whose content changed in
     between (it kept recording, or was exported with a different `--redaction-file`)
     gets a different id: **a second copy**, by design, since remap keeps both.
+    A parent run or replay source that **isn't in the bundle** is not kept as a link:
+    the old id could name an unrelated run in this database. It is removed from the
+    copy (`agentflight.run.parent_run_id`, `agentflight.replay.source_run`; the run has no
+    parent and no replay source here) and the bundle's value is kept in
+    `agentflight.import.original_parent_run_id` or
+    `agentflight.import.original_replay_source_run`, only if it is a well-formed run id
+    (32 lowercase hex characters; these keys are never redacted, so any other value is
+    dropped with the link). The rest of the record
+    (`agentflight.run.parent_span_id`, `agentflight.replay.mode`, steps) is kept as it is.
   - `fail`: stop at the first run id that is already stored (even an identical one).
 - **Span ids:** the database would store the same span id under two runs, but import
   refuses a run whose span id is already stored under another run, unless that run is a
-  copy of the same run (a remapped copy and its original). It never overwrites or merges
-  events. The check runs in the run's write transaction, after its events are inserted
+  copy of the same run (a remapped copy and its original) **and** the stored span is the
+  same span: same parent span, kind, name and start time. (Which run a bundle's run is
+  a copy of comes from the bundle, which can name any run id; the span check stops it
+  from reusing a stored run's span ids for other spans. A copy that kept recording keeps
+  its earlier spans as they were, so it passes.) It never overwrites or merges events. The check runs in the run's write transaction, after its events are inserted
   and before the commit: on SQLite that transaction holds the write lock, and on
   Postgres imports take an advisory lock, so no other import can slip a span in between.
 - **Links to runs that aren't in the bundle or the database are kept** as dangling ids, as
-  at ingest.
+  at ingest, except with `remap` (above).
 - **Provenance:** the run span (or the first event, for a run without one) gets
   `agentflight.import.bundle_id` and `agentflight.import.imported_at_ns`, and remapped
-  runs `agentflight.import.original_run_id`. These three keys are protected from
-  redaction and left out of `content_sha256` (only these three; any other attribute
-  counts), so an imported run exports with the same hash. Any `agentflight.import.*` in
+  runs `agentflight.import.original_run_id` (and, for a cleared external link,
+  `original_parent_run_id` / `original_replay_source_run`). These five keys are
+  protected from redaction and left out of `content_sha256` (only these five; any other
+  attribute counts), so an imported run exports with the same hash. Any `agentflight.import.*` in
   the bundle is discarded and the import writes its own, and ingest (`/v1/spans`, OTLP)
   strips client-sent `agentflight.import.*` attributes, so only the importer writes them.
 - **Postgres can't store NUL characters** (`\u0000`) in JSON: a run that has one is

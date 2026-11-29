@@ -75,6 +75,10 @@ IMPORT_PREFIX = "agentflight.import."
 IMPORT_BUNDLE_ID = "agentflight.import.bundle_id"  # the bundle it came from
 IMPORT_IMPORTED_AT = "agentflight.import.imported_at_ns"  # server clock, ns
 IMPORT_ORIGINAL_RUN_ID = "agentflight.import.original_run_id"  # set when the id was remapped
+# With remap: a parent / replay source run id that wasn't in the bundle. The link is cleared
+# (the id could name an unrelated run here) and the bundle's value kept in these.
+IMPORT_ORIGINAL_PARENT_RUN_ID = "agentflight.import.original_parent_run_id"
+IMPORT_ORIGINAL_REPLAY_SOURCE_RUN = "agentflight.import.original_replay_source_run"
 
 # JSON object: attribute key -> {original_length, stored_length, reason}
 TRUNCATED = "agentflight.truncated"

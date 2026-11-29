@@ -523,14 +523,15 @@ def create_app(engine: Engine | None = None, settings: Settings | None = None) -
                     headers={"Retry-After": IMPORT_BUSY_RETRY_AFTER},
                 )
             try:
-                return await run_import(source, on_conflict, dry_run, atomic)
+                details = authorize(request, Permission.READ) is None
+                return await run_import(source, on_conflict, dry_run, atomic, details)
             finally:
                 app.state.import_lock.release()
         finally:
             source.close()
 
     async def run_import(
-        source: importer.Source, on_conflict: str, dry_run: bool, atomic: bool
+        source: importer.Source, on_conflict: str, dry_run: bool, atomic: bool, details: bool
     ) -> JSONResponse:
         limits = importer.ImportLimits(
             max_bytes=settings.max_import_bytes,
@@ -548,6 +549,8 @@ def create_app(engine: Engine | None = None, settings: Settings | None = None) -
                 on_conflict=on_conflict,
                 dry_run=dry_run,
                 atomic=atomic,
+                # without read permission, reasons don't describe stored runs
+                details=details,
             )
         except importer.ImportRefused as exc:
             raise HTTPException(
