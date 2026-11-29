@@ -73,12 +73,17 @@ def make(engine: Engine, **settings: Any) -> TestClient:
 def file_engine(tmp_path: Path) -> Iterator[Engine]:
     """A database the CLI can open by URL: the Postgres test database, or a SQLite file."""
     engine = make_engine(TEST_URL or f"sqlite:///{tmp_path / 'export.db'}")
-    Base.metadata.drop_all(engine)
+
+    def reset() -> None:
+        # CI's migration step (upgrade, then downgrade base) leaves an empty alembic_version.
+        with engine.begin() as conn:
+            conn.execute(text("DROP TABLE IF EXISTS alembic_version"))
+        Base.metadata.drop_all(engine)
+
+    reset()
     Base.metadata.create_all(engine)
     yield engine
-    with engine.begin() as conn:
-        conn.execute(text("DROP TABLE IF EXISTS alembic_version"))
-    Base.metadata.drop_all(engine)
+    reset()
     engine.dispose()
 
 
