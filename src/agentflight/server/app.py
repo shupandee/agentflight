@@ -353,6 +353,7 @@ def create_app(engine: Engine | None = None, settings: Settings | None = None) -
                     run_ids,
                     policy=export_policy if apply_policy else None,
                     max_chars=settings.max_attribute_chars,
+                    max_spool_bytes=settings.max_export_spool_bytes,
                 )
 
         body: Iterator[bytes] = bundle.gzipped(lines()) if compress else lines()

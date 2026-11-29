@@ -8,6 +8,10 @@ import hashlib
 import io
 import json
 import os
+import stat
+import subprocess
+import sys
+import tempfile
 import tracemalloc
 from collections.abc import Iterator
 from pathlib import Path
@@ -1003,3 +1007,142 @@ def test_float_hash_parity_between_sqlite_and_postgres(engine: Engine) -> None:
             assert tool_here["x.one"] == 10**20 and isinstance(tool_here["x.one"], int)
     finally:
         other.dispose()
+
+
+# --- spill files ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def spill(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> list[Any]:
+    """Spool past 1 KiB to a temporary file in ``tmp_path/tmp``; the files opened."""
+    tmp = tmp_path / "tmp"
+    tmp.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp))
+    monkeypatch.setattr(export, "SPOOL_MEMORY", 1024)
+    opened: list[Any] = []
+    real = export.spill_file
+
+    def recording() -> Any:
+        fh = real()
+        opened.append(fh)
+        return fh
+
+    monkeypatch.setattr(export, "spill_file", recording)
+    return opened
+
+
+def test_export_spill_file_is_owner_only_unnamed_and_closed(
+    engine: Engine, spill: list[Any]
+) -> None:
+    store(engine, A_RUN, ["x" * 5_000, "y" * 5_000])
+    tmp = Path(tempfile.gettempdir())
+    old = os.umask(0)  # even with a permissive umask
+    try:
+        with session_factory(engine)() as session:
+            job = iter(export.Export(session, [A_RUN]))
+            next(job)  # the header
+            next(job)  # the run line: the run is spooled by now
+            assert len(spill) == 1
+            st = os.fstat(spill[0].fileno())
+            assert stat.S_IMODE(st.st_mode) == 0o600
+            assert st.st_nlink == 0  # no name: nobody can open it, and a crash removes it
+            assert list(tmp.iterdir()) == []
+            rest = b"".join(job)
+    finally:
+        os.umask(old)
+    assert spill[0].closed
+    assert b"y" * 5_000 in rest
+
+
+def test_export_spill_file_is_removed_when_the_export_stops(
+    engine: Engine, spill: list[Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store(engine, A_RUN, ["x" * 5_000, "y" * 5_000])
+    store(engine, B_RUN, ["z" * 5_000])
+    # a client that goes away mid-run: the generator is closed
+    with session_factory(engine)() as session:
+        job = iter(export.Export(session, [A_RUN, B_RUN]))
+        next(job), next(job), next(job)
+        job.close()  # type: ignore[attr-defined]
+    assert len(spill) == 1 and spill[0].closed
+    # an export that stops on an error while the spool is being written
+    real = export.event_rows
+    calls = 0
+
+    def failing(session: Session, run_id: str, chunk: int = 500) -> Iterator[dict[str, Any]]:
+        nonlocal calls
+        calls += 1
+        for n, event in enumerate(real(session, run_id, chunk)):
+            if calls == 2 and n == 2:
+                raise export.ExportError("stopped")
+            yield event
+
+    monkeypatch.setattr(export, "event_rows", failing)
+    with session_factory(engine)() as session, pytest.raises(export.ExportError):
+        b"".join(export.Export(session, [A_RUN]))
+    assert len(spill) == 2 and spill[1].closed
+    assert list(Path(tempfile.gettempdir()).iterdir()) == []
+
+
+def test_export_spool_is_bounded(
+    engine: Engine, file_engine: Engine, cli_db: str, tmp_path: Path, spill: list[Any]
+) -> None:
+    store(engine, A_RUN, ["x" * 5_000, "y" * 5_000])
+    with pytest.raises(export.ExportError, match="larger than the export spool cap"):
+        export_bytes(engine, [A_RUN], max_spool_bytes=8_000)
+    assert spill and all(f.closed for f in spill)
+    assert export_bytes(engine, [A_RUN], max_spool_bytes=100_000).count(b"\n") == 6
+    # the CLI flag and the server setting
+    store(file_engine, A_RUN, ["x" * 5_000])
+    out = tmp_path / "out.afb.jsonl"
+    assert main(["export", A_RUN, "--url", cli_db, "-o", str(out), "--max-spool-bytes", "100"])
+    assert not out.exists() and not Path(f"{out}.partial").exists()
+    assert main(["export", A_RUN, "--url", cli_db, "-o", str(out)]) == 0
+    assert Settings().max_export_spool_bytes == export.DEFAULT_MAX_SPOOL_BYTES == 2**30
+    with pytest.raises(RuntimeError, match="AGENTFLIGHT_MAX_EXPORT_SPOOL_BYTES"):
+        Settings(api_key=TEST_KEY, max_export_spool_bytes=0).validate()
+    with make(engine, max_export_spool_bytes=8_000) as c, pytest.raises(export.ExportError):
+        c.get(f"/v1/runs/{A_RUN}/export")  # the stream stops (the client sees it cut)
+
+
+_CRASH_SCRIPT = """
+import sys, time
+from agentflight.server import export
+from agentflight.server.db import make_engine, session_factory
+export.SPOOL_MEMORY = 1024
+real = export.Spool.chunks
+def stalled(self, size=65536):
+    print(self.file.fileno(), flush=True)
+    time.sleep(600)
+    yield from real(self, size)
+export.Spool.chunks = stalled
+with session_factory(make_engine(sys.argv[1]))() as session:
+    for _ in export.Export(session, [sys.argv[2]]):
+        pass
+"""
+
+
+@pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="needs /proc (Linux)")
+def test_export_spill_file_does_not_outlive_a_crash(
+    file_engine: Engine, cli_db: str, tmp_path: Path
+) -> None:
+    store(file_engine, A_RUN, ["x" * 5_000, "y" * 5_000])
+    tmp = tmp_path / "tmp"
+    tmp.mkdir()
+    env = {**os.environ, "TMPDIR": str(tmp)}
+    proc = subprocess.Popen(
+        [sys.executable, "-c", _CRASH_SCRIPT, cli_db, A_RUN],
+        env=env,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert proc.stdout is not None
+        fd = proc.stdout.readline().strip()
+        target = os.readlink(f"/proc/{proc.pid}/fd/{fd}")
+        assert target.startswith(str(tmp)) and target.endswith("(deleted)")
+        assert list(tmp.iterdir()) == []  # never had a name to leave behind
+    finally:
+        proc.kill()  # SIGKILL: no cleanup code runs
+        proc.wait()
+    assert list(tmp.iterdir()) == []

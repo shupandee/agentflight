@@ -15,6 +15,8 @@ file hash (never its patterns).
 from __future__ import annotations
 
 import hashlib
+import io
+import os
 import tempfile
 import time
 import uuid
@@ -30,9 +32,13 @@ from agentflight import __version__, bundle, redaction
 from agentflight import attributes as A
 from agentflight.server import service
 from agentflight.server.models import Event, Run
+from agentflight.server.settings import DEFAULT_MAX_EXPORT_SPOOL_BYTES
 
 DEFAULT_CHUNK = 500
 SPOOL_MEMORY = 8 * 1024 * 1024  # a run's event lines kept in memory before a temp file
+# The largest run (its event lines, uncompressed) an export spools; a larger run stops the
+# export. The spool holds stored (possibly unredacted) values, so it is bounded.
+DEFAULT_MAX_SPOOL_BYTES = DEFAULT_MAX_EXPORT_SPOOL_BYTES
 
 
 class ExportError(Exception):
@@ -275,6 +281,65 @@ def redact_event(
     }
 
 
+# --- the spool -----------------------------------------------------------------------------
+
+
+def spill_file() -> IO[bytes]:
+    """A temporary file for a spool that outgrew memory: created owner-only (0600) in the
+    temp directory (``TMPDIR``) and, on POSIX, without a name (``O_TMPFILE``, or unlinked
+    as soon as it is created), so it disappears when closed or when the process dies,
+    crash included, and no other user or process can open it by path."""
+    fh = tempfile.TemporaryFile()  # noqa: SIM115 (closed by the Spool)
+    if hasattr(os, "fchmod"):
+        os.fchmod(fh.fileno(), 0o600)
+    return fh
+
+
+class Spool:
+    """A run's event lines between its read transaction and sending them: in memory up to
+    ``memory`` bytes, then in a :func:`spill_file`; never more than ``cap`` bytes (else
+    :class:`ExportError`). Closed (the file removed) when the run is sent or the export
+    stops, by the ``with`` block."""
+
+    def __init__(self, *, memory: int, cap: int) -> None:
+        self.memory, self.cap = memory, cap
+        self.size = 0
+        self._buffer: io.BytesIO | None = io.BytesIO()
+        self.file: IO[bytes] | None = None
+
+    def write(self, data: bytes) -> None:
+        if self.size + len(data) > self.cap:
+            raise ExportError(
+                f"a run's event lines are larger than the export spool cap ({self.cap:,} "
+                "bytes; AGENTFLIGHT_MAX_EXPORT_SPOOL_BYTES, or --max-spool-bytes on the CLI)"
+            )
+        self.size += len(data)
+        if self.file is None and self.size > self.memory:
+            self.file = spill_file()
+            assert self._buffer is not None
+            self.file.write(self._buffer.getbuffer())
+            self._buffer = None
+        (self.file or self._buffer).write(data)  # type: ignore[union-attr]
+
+    def chunks(self, size: int = 64 * 1024) -> Iterator[bytes]:
+        source = self.file or self._buffer
+        assert source is not None
+        source.seek(0)
+        while chunk := source.read(size):
+            yield chunk
+
+    def close(self) -> None:
+        if self.file is not None:
+            self.file.close()
+        self._buffer = None
+
+    def __enter__(self) -> Spool:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+
 # --- the bundle ----------------------------------------------------------------------------
 
 
@@ -295,6 +360,7 @@ class Export:
         max_chars: int | None = None,
         chunk: int = DEFAULT_CHUNK,
         bundle_id: str | None = None,
+        max_spool_bytes: int = DEFAULT_MAX_SPOOL_BYTES,
     ) -> None:
         self.session = session
         self.run_ids = list(run_ids)
@@ -302,6 +368,7 @@ class Export:
         self.max_chars = max_chars
         self.chunk = chunk
         self.bundle_id = bundle_id or str(uuid.uuid4())
+        self.max_spool_bytes = max_spool_bytes
         self.encoder = bundle.Encoder()
         self.sha256: str | None = None
 
@@ -334,24 +401,23 @@ class Export:
         )
         for run_id in self.run_ids:
             # One read transaction per run, held only while the run is read from the
-            # database: its event lines go to a spool (memory up to SPOOL_MEMORY, then a
-            # temporary file) and are sent after the transaction ends, so a slow client
-            # or disk never keeps a transaction (or SQLite's read lock) open.
-            with tempfile.SpooledTemporaryFile(max_size=SPOOL_MEMORY) as spool:
+            # database: its event lines go to a spool (memory up to SPOOL_MEMORY, then an
+            # unnamed owner-only temporary file, at most max_spool_bytes) and are sent
+            # after the transaction ends, so a slow client or disk never keeps a
+            # transaction open.
+            with Spool(memory=SPOOL_MEMORY, cap=self.max_spool_bytes) as spool:
                 self._begin_run()
                 try:
                     run_line = self._read_run(run_id, spool)
                 finally:
                     session.commit()
                 yield run_line
-                spool.seek(0)
-                while chunk := spool.read(64 * 1024):
-                    yield chunk
+                yield from spool.chunks()
         end = self.encoder.end()
         self.sha256 = self.encoder.sha256
         yield end
 
-    def _read_run(self, run_id: str, spool: IO[bytes]) -> bytes:
+    def _read_run(self, run_id: str, spool: Spool) -> bytes:
         run = self.session.get(Run, run_id)
         if run is None:  # deleted since it was selected
             raise ExportError(f"run {run_id} was deleted during the export")

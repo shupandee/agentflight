@@ -147,7 +147,13 @@ def export_command(args: argparse.Namespace, settings: Settings) -> int:
                 raise CliError(_too_many(exc)) from exc
         compress = args.gzip or (args.output != "-" and args.output.endswith(".gz"))
         with sessions() as session:
-            job = export.Export(session, ids, policy=policy, max_chars=settings.max_attribute_chars)
+            job = export.Export(
+                session,
+                ids,
+                policy=policy,
+                max_chars=settings.max_attribute_chars,
+                max_spool_bytes=args.max_spool_bytes or settings.max_export_spool_bytes,
+            )
             chunks: Iterator[bytes] = bundle.gzipped(iter(job)) if compress else iter(job)
             try:
                 if args.output == "-":
@@ -238,6 +244,14 @@ def main(argv: list[str] | None = None) -> int:
         help=f"refuse if filters match more runs than this (default {DEFAULT_MAX_RUNS})",
     )
 
+    exp.add_argument(
+        "--max-spool-bytes",
+        type=int,
+        default=None,
+        help="largest run (bytes of event lines) to spool to a temporary file "
+        "(default AGENTFLIGHT_MAX_EXPORT_SPOOL_BYTES, 1 GiB)",
+    )
+
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO)
 
@@ -245,6 +259,8 @@ def main(argv: list[str] | None = None) -> int:
         logging.getLogger("alembic").setLevel(logging.WARNING)  # reading the head revision
         if args.max_runs < 1:
             parser.error("--max-runs must be positive")
+        if args.max_spool_bytes is not None and args.max_spool_bytes < 1:
+            parser.error("--max-spool-bytes must be positive")
         try:
             return export_command(args, Settings.from_env())
         except CliError as exc:

@@ -79,6 +79,8 @@ DEFAULT_MAX_DIFF_CHARS = 32 * 1024 * 1024
 DEFAULT_MAX_CONCURRENT_DIFFS = 2
 # Runs one GET /v1/export (or a single run's export with linked runs) may write.
 DEFAULT_MAX_EXPORT_RUNS = 500
+# Largest run an export spools to a temporary file (bytes of its event lines); see export.
+DEFAULT_MAX_EXPORT_SPOOL_BYTES = 1024 * 1024 * 1024
 
 
 def _int(name: str, default: int) -> int:
@@ -134,6 +136,7 @@ class Settings:
     # thread; in-memory SQLite always runs on a thread)
     diff_processes: bool = True
     max_export_runs: int = DEFAULT_MAX_EXPORT_RUNS
+    max_export_spool_bytes: int = DEFAULT_MAX_EXPORT_SPOOL_BYTES
 
     @property
     def api_keys(self) -> dict[str, frozenset[Permission]]:
@@ -180,6 +183,7 @@ class Settings:
             "AGENTFLIGHT_MAX_DIFF_CHARS": self.max_diff_chars,
             "AGENTFLIGHT_MAX_CONCURRENT_DIFFS": self.max_concurrent_diffs,
             "AGENTFLIGHT_MAX_EXPORT_RUNS": self.max_export_runs,
+            "AGENTFLIGHT_MAX_EXPORT_SPOOL_BYTES": self.max_export_spool_bytes,
         }
         for name, value in limits.items():
             if value <= 0:
@@ -239,4 +243,7 @@ class Settings:
             ),
             diff_processes=_bool("AGENTFLIGHT_DIFF_PROCESSES", True),
             max_export_runs=_int("AGENTFLIGHT_MAX_EXPORT_RUNS", DEFAULT_MAX_EXPORT_RUNS),
+            max_export_spool_bytes=_int(
+                "AGENTFLIGHT_MAX_EXPORT_SPOOL_BYTES", DEFAULT_MAX_EXPORT_SPOOL_BYTES
+            ),
         )
