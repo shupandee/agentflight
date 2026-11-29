@@ -16,9 +16,9 @@ from sqlalchemy.exc import IntegrityError, InterfaceError, OperationalError
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
-from agentflight import __version__
+from agentflight import __version__, diff
 from agentflight.redaction import Policy, PolicyError
-from agentflight.server import otlp, service
+from agentflight.server import diffing, otlp, service
 from agentflight.server.auth import RedactingFilter, authorize, require
 from agentflight.server.db import make_engine, session_factory
 from agentflight.server.limits import BodySizeLimit, PayloadTooLarge, check_spans
@@ -106,6 +106,7 @@ def create_app(engine: Engine | None = None, settings: Settings | None = None) -
     app = FastAPI(title="AgentFlight", version=__version__)
     app.state.settings = settings
     app.state.redaction = policy
+    app.state.diff_gate = diffing.DiffGate(settings.max_concurrent_diffs)
 
     @app.exception_handler(RequestValidationError)
     async def validation_error(request: Request, exc: RequestValidationError) -> JSONResponse:
@@ -273,6 +274,35 @@ def create_app(engine: Engine | None = None, settings: Settings | None = None) -
         if run is None:
             raise HTTPException(status_code=404, detail="run not found")
         return run
+
+    @app.get("/v1/runs/{base_id}/diff/{head_id}", dependencies=[CanRead])
+    def diff_runs(
+        base_id: str, head_id: str, session: SessionDep, payload_diffs: bool = True
+    ) -> JSONResponse:
+        """Compare two stored runs (base → head). 404 if either id is malformed or not
+        stored, 413 if either run is over AGENTFLIGHT_MAX_DIFF_SPANS or
+        AGENTFLIGHT_MAX_DIFF_CHARS (checked before loading payloads), 429 with Retry-After
+        if AGENTFLIGHT_MAX_CONCURRENT_DIFFS diffs are already running."""
+        try:
+            result = diffing.diff_by_id(
+                session,
+                settings,
+                app.state.diff_gate,
+                base_id,
+                head_id,
+                payload_diffs=payload_diffs,
+            )
+        except service.DiffRunNotFound as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except diff.DiffTooLarge as exc:
+            raise HTTPException(status_code=413, detail=str(exc)) from exc
+        except diffing.DiffBusy as exc:
+            raise HTTPException(
+                status_code=429,
+                detail=str(exc),
+                headers={"Retry-After": str(diffing.RETRY_AFTER_SECONDS)},
+            ) from exc
+        return JSONResponse(result.to_dict())
 
     @app.get("/v1/runs/{run_id}/events/{span_id}", response_model=EventOut, dependencies=[CanRead])
     def get_event(run_id: str, span_id: str, session: SessionDep) -> EventOut:
