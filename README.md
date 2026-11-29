@@ -1064,6 +1064,61 @@ Runs with no timestamps are kept. `DELETE /v1/runs/{id}` (which needs the `delet
 permission) removes a single run with all its events, including the messages and tool
 payloads stored on them.
 
+## Export
+
+`agentflight-server export` writes stored runs to a bundle: a versioned JSONL file
+(`*.afb.jsonl`, or gzipped `*.afb.jsonl.gz`), one JSON object per line. Import (moving
+runs to another server, including SQLite to Postgres) comes in the next release.
+
+```bash
+agentflight-server export RUN_ID -o run.afb.jsonl              # one run (or several ids)
+agentflight-server export --name checkout --since 2026-11-01 -o runs.afb.jsonl.gz
+agentflight-server export RUN_ID --with-children --with-replay-source -o bundle.afb.jsonl
+agentflight-server export RUN_ID --redaction-file policy.toml -o shareable.afb.jsonl
+```
+
+Like `cleanup`, it works directly on `AGENTFLIGHT_DATABASE_URL` (or `--url`), and refuses a
+database that isn't migrated to the current revision. Without run ids it takes the run
+list filters (`--status`, `--name`, `--since`/`--until` as Unix ns or ISO 8601, UTC
+unless an offset is given, `--model`, `--tool`, `--meta key:value`, `--has-parent`/
+`--no-parent`) and exports the matching runs, newest first; more than `--max-runs` (1,000)
+matches is an error rather than a surprise full dump. Output goes to stdout unless `-o`
+is given; a file is written as `FILE.partial` and renamed when complete. Exit 0, or 2 on
+an error.
+
+- **What's in it:** a header (`schema_version: 1`, a `bundle_id`, the AgentFlight version,
+  the source database's dialect and revision, and the export policy if any), then each
+  run line followed by all its events in start order, then an end record with the run and
+  event counts and a sha256 of everything before it.
+- **Values exactly as stored:** payloads stay JSON strings, and `agentflight.redacted`
+  and `agentflight.truncated` are kept. Derived data (event columns such as `model`, and
+  run totals) is left out; the importer recomputes it.
+- **Checksums:** each run line has `content_sha256`, over its canonical JSON (sorted
+  keys) and its events, leaving out `last_seen_ns` and any `agentflight.import.*`
+  attributes. It is the same whether the run is stored in SQLite or Postgres. The
+  checksums catch corruption and truncation, not tampering: bundles are not signed.
+- **Redaction:** what was redacted at ingest is exported as its marker; the server never
+  had the original. A policy is **not** applied to older runs by default. With
+  `--redaction-file` (or `apply_policy=true` on the API, using the server's policy) it is
+  applied to the exported copy only, the database is not changed, its report is merged
+  into each event's `agentflight.redacted`, and the header records the rule names and the
+  policy file's sha256 (never the patterns). In `reject` mode a span that can't be
+  redacted stops the export.
+- **Linked runs** are included only when asked for: `--with-children` adds sub-agent runs
+  (following `parent_run_id` down, repeatedly), and `--with-replay-source` adds the run a
+  replay or fork came from (and its source, and so on). Otherwise a link stays a dangling
+  id.
+- **Streaming:** events are read in chunks of 500 (a server-side cursor on Postgres), so
+  memory doesn't grow with a run or the bundle. Each run is read twice, once to count and
+  hash it (its run line comes first) and once to write it. If a run changes between the
+  two reads (a run still being recorded), the export stops before the end record, so the
+  file can't be imported by mistake; export it again.
+
+Over HTTP: `GET /v1/runs/{id}/export` and `GET /v1/export` (same filters, `limit` and
+`offset` as `GET /v1/runs`) stream the same bundle (`application/x-ndjson`, or
+`application/gzip` with `gzip=true`), with `with_children`, `with_replay_source` and
+`apply_policy`.
+
 ## HTTP API
 
 The API is versioned by its `/v1` prefix. From 0.1.0 on, `/v1` only changes in ways
@@ -1080,6 +1135,8 @@ should ignore fields they don't know); a breaking change would mean `/v2`, serve
 | `GET` | `/v1/runs/{run_id}` | read | One run with its events ordered by start time. Every event with payloads by default (what replay uses). `events_limit` (1-1000) and `events_offset` page the events; `payloads=false` leaves recorded payloads (messages, outputs, args, stack traces) out and lists them in each event's `omitted` |
 | `GET` | `/v1/runs/{run_id}/events/{span_id}` | read | One event with all of its payloads |
 | `GET` | `/v1/runs/{base_id}/diff/{head_id}` | read | [Compare two runs](#comparing-runs) (`RunDiff.to_dict()`). `payload_diffs=false` skips text diffs. `404` for an unknown or malformed id, `413` over `AGENTFLIGHT_MAX_DIFF_SPANS`/`AGENTFLIGHT_MAX_DIFF_CHARS`, `429` with `Retry-After` when `AGENTFLIGHT_MAX_CONCURRENT_DIFFS` diffs are running, `503` if the diff worker died |
+| `GET` | `/v1/runs/{run_id}/export` | read | The run as an [AgentFlight bundle](#export) (`application/x-ndjson`). `with_children`, `with_replay_source` add linked runs; `apply_policy=true` applies the server's redaction policy to the exported copy (`400` without one); `gzip=true` gzips it. `404` for an unknown or malformed id |
+| `GET` | `/v1/export` | read | The runs `GET /v1/runs` would list with the same filters, `limit` (1-500, default 50) and `offset`, as one bundle; same options as above |
 | `DELETE` | `/v1/runs/{run_id}` | delete | Delete a run and all its events (`204`, or `404`) |
 | `GET` | `/health` | none | Liveness (process is up) |
 | `GET` | `/ready` | none | Readiness (database reachable and migrated); 503 otherwise |

@@ -65,6 +65,18 @@ All notable changes to AgentFlight. The HTTP API is versioned by its `/v1` prefi
   `Retry-After`; `--local` diffs the fetched runs on this machine; a `404` for the
   endpoint itself is reported as an old server, not a missing run.
 - **`Recording.diff(other, options=None)`**: `diff_runs(self.run, other.run, options)`.
+- **Run export:** `agentflight-server export [RUN_ID ...] [filters] [-o FILE]` (directly on
+  the database, like `cleanup`) and `GET /v1/runs/{id}/export` and `GET /v1/export` (read
+  permission) write stored runs to a versioned JSONL bundle (`schema_version: 1`, header,
+  run lines followed by their events, an end record with counts and a sha256; optionally
+  gzipped). Values are exported as stored, without derived columns or totals; each run
+  has a `content_sha256` that is the same on SQLite and Postgres. Events are streamed in
+  chunks. Linked runs only with `--with-children`/`--with-replay-source`. Nothing is
+  re-redacted unless `--redaction-file` (or `apply_policy=true`) is given; it changes the
+  file only and is recorded in the header. The CLI refuses an unmigrated database, and
+  more than `--max-runs` (1,000) matching runs. The format and reader are in
+  `agentflight.bundle`. Import comes in the next PR.
+- `agentflight.redaction.merge_reports()` merges two `agentflight.redacted` maps.
 - Design for run diff and export/import: `docs/design/run-diff-export.md`.
 
 ### Changed

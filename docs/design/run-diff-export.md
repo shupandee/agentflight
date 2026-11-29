@@ -1,6 +1,6 @@
 # Run diff and export/import: design
 
-Status: approved (2026-11-29). All 12 open questions are resolved (§6). PR 1, the diff core (`agentflight.diff`), implements §1.2 to §1.4 and the limits in §1.3; the API, viewer and CLI (§1.6) and export/import (§2) come in later PRs.
+Status: approved (2026-11-29). All 12 open questions are resolved (§6). PR 1, the diff core (`agentflight.diff`), implements §1.2 to §1.4 and the limits in §1.3; PR 2 the API, viewer and CLI (§1.6); PR 3 the bundle format and export (§2.1 to §2.3, §2.5 export side, §2.6 export commands). Import (§2.4, the rest of §2.5 to §2.7) comes in PR 4.
 Written against v0.3.0 (`64f08a8`).
 
 ## 0. What the code gives us today (and what this design builds on)
@@ -317,6 +317,8 @@ Each PR has its own CHANGELOG entry and README section; behaviour changes are li
    - **Memory gate:** PR 2 measures the server's peak memory for loading and diffing two runs at the caps (one machine, labelled so). **PR 2 does not merge with the 64 Mi-character default unmeasured.** The server default may be lower than the library default (`DiffOptions.max_chars`). Done: `docs/benchmarks/diff-memory-2026-11-29.md` (`scripts/bench_diff_memory.py`, SQLite and Postgres). Two 64 Mi runs added about 203 to 278 MiB per diff (1,001 and 10,001 spans); the server default is 32 Mi (about 106 to 182 MiB per diff measured), with 2 concurrent diffs.
    - **Concurrency:** a small limit on concurrent diffs (`AGENTFLIGHT_MAX_CONCURRENT_DIFFS`), returning 429 with `Retry-After` when it is full, so a few large diffs can't exhaust server memory.
 3. **Bundle format and export:** format module (`agentflight/bundle.py`, pure: writer, reader, hashing, validation), `redaction.merge_reports()`, `agentflight-server export`, and the `GET /v1/runs/{id}/export` and `GET /v1/export` endpoints.
+   - As built: the run line comes before its events but carries their count and hash, so export reads each run twice from the database (hash, then write), streaming both times; a run that changes in between stops the export before the end record. Postgres exports run in one REPEATABLE READ snapshot. Linked runs (`--with-children`, `--with-replay-source`) are followed repeatedly until nothing new is found. The CLI refuses more than `--max-runs` (default 1,000) filter matches, and takes `--since`/`--until` as Unix ns or ISO 8601. The API gzips with `gzip=true`. In `reject` mode, a span the export policy can't redact stops the export.
+   - The reader's validation tests are named `test_read_*` here (truncated, checksum, newer schema, unknown keys, size caps); the `test_import_*` tests in §4 come with import in PR 4.
 4. **Import:** `service.import_runs`, conflict policies, remapping, target-policy application, limits and NUL check, `agentflight-server import`, `POST /v1/import`, the new protected attributes, and the round-trip tests.
 5. **(Optional)** client-side `agentflight export/import --endpoint`.
 
