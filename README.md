@@ -347,7 +347,7 @@ totals recomputed in SQL), so exporter and Collector retries can't double-count.
 | `401` / `403` | Missing or wrong key / a key without `ingest` | no |
 | `413` | Body over `AGENTFLIGHT_MAX_BODY_BYTES`, compressed **or decompressed** (decompression stops at the cap, so a gzip bomb can't use more memory than that), or more than `AGENTFLIGHT_MAX_SPANS_PER_BATCH` spans | no |
 | `415` | Another `Content-Type`, or a `Content-Encoding` other than `gzip` / `identity` | no |
-| `503` | The database is unavailable (with `Retry-After`) | yes |
+| `503` | The database is unavailable, or SQLite is locked by another write (with `Retry-After`) | yes |
 
 Errors carry a `google.rpc.Status` body. The server never answers `429` (it has no rate
 limit). Unlike the SDK's exporter, stock OTLP exporters don't split a batch on `413`; the
@@ -1135,7 +1135,8 @@ error.
   written to the file (after any export-time redaction), as canonical JSON: sorted keys,
   and every integral float written as an integer (`2.0` as `2`, `1e20` as
   `100000000000000000000`, `-0.0` as `0`; NaN and Infinity are refused). It leaves out
-  `last_seen_ns` and any `agentflight.import.*` attributes. So it is the same whether the
+  `last_seen_ns` and the three import provenance attributes (`agentflight.import.bundle_id`,
+  `imported_at_ns`, `original_run_id`; no other). So it is the same whether the
   run is stored in SQLite or Postgres. (Postgres keeps JSON numbers as exact decimals, so
   a very large float, say `1e20`, comes back as the integer `100000000000000000000`
   after a move between the two; the value is equal and the hash is the same.) The
@@ -1222,9 +1223,13 @@ report comes back as JSON: `200` when every run is stored, `409` when some run i
   instead: all runs or none (for small bundles).
 - **Nothing derived is trusted.** Event columns (model, tokens, cost, ...) and run totals
   are recomputed from the events, as ingest does. The run's name, status, root span,
-  end time, metadata and parent run are derived from its events too, and a run line that
-  doesn't match its events refuses the run ("the run line's status doesn't match its
-  events"). `last_seen_ns` is kept (clamped to now).
+  start and end time, metadata, dropped spans and parent run are derived from its events
+  too, and **those values are stored**. Where the run line disagrees (a status that
+  depended on time, such as `abandoned`, a run from a version that derived it
+  differently, an edited bundle), the run is still imported, and the report lists each
+  difference under the run's `adjustments` (`field`, `bundle`, `recomputed`; the CLI
+  names the fields). The hashes catch corruption either way. `last_seen_ns` is kept
+  (clamped to now), so an abandoned run stays abandoned.
 - **The server's redaction policy applies**, as at ingest, with the reports merged into
   the bundle's `agentflight.redacted` map; under `reject`, a run with a rejected span is
   refused whole. The run's hash is taken **after** the policy, so importing the same
@@ -1235,20 +1240,30 @@ report comes back as JSON: `200` when every run is stored, `409` when some run i
     event count in the reason (usually a run exported while still running). Nothing
     picks a "newer" copy for you.
   - `replace`: the bundle's copy replaces the stored run, in one transaction.
-  - `remap`: every run of the bundle gets a new id, `sha256("agentflight-import:" +
-    bundle_id + ":" + id)[:32]`, and links between them (parent run, replay source) are
-    rewritten. The same bundle remapped twice gives `unchanged`.
+  - `remap`: every run of the bundle gets a new id, and links between them (parent run,
+    replay source) are rewritten. The new id is deterministic, keyed on the run's id and
+    its `content_sha256` in the bundle, **not on the bundle**: `sha256("agentflight-import:"
+    + id + ":" + content_sha256)[:32]`. So the same run with the same content gets the same
+    id from any bundle: exported twice into two bundles and imported twice with `remap`,
+    it is one copy (the second import is `unchanged`). A run whose content changed in
+    between (it kept recording, or was exported with a different `--redaction-file`)
+    gets a different id: **a second copy**, by design, since remap keeps both.
   - `fail`: stop at the first run id that is already stored (even an identical one).
 - **Span ids:** the database would store the same span id under two runs, but import
   refuses a run whose span id is already stored under another run, unless that run is a
   copy of the same run (a remapped copy and its original). It never overwrites or merges
-  events.
+  events. The check runs in the run's write transaction, after its events are inserted
+  and before the commit: on SQLite that transaction holds the write lock, and on
+  Postgres imports take an advisory lock, so no other import can slip a span in between.
 - **Links to runs that aren't in the bundle or the database are kept** as dangling ids, as
   at ingest.
 - **Provenance:** the run span (or the first event, for a run without one) gets
   `agentflight.import.bundle_id` and `agentflight.import.imported_at_ns`, and remapped
-  runs `agentflight.import.original_run_id`. They are protected from redaction and left
-  out of `content_sha256`, so an imported run exports with the same hash.
+  runs `agentflight.import.original_run_id`. These three keys are protected from
+  redaction and left out of `content_sha256` (only these three; any other attribute
+  counts), so an imported run exports with the same hash. Any `agentflight.import.*` in
+  the bundle is discarded and the import writes its own, and ingest (`/v1/spans`, OTLP)
+  strips client-sent `agentflight.import.*` attributes, so only the importer writes them.
 - **Postgres can't store NUL characters** (`\u0000`) in JSON: a run that has one is
   refused with the span and attribute named, before anything is written for it.
 - **Caps, checked while reading, before any work:** decompressed bytes
@@ -1257,12 +1272,21 @@ report comes back as JSON: `200` when every run is stored, `409` when some run i
   `AGENTFLIGHT_MAX_BODY_BYTES` for each line (and for the compressed HTTP body), so a gzip
   bomb stops at the cap. Input that can't be read twice (stdin, the HTTP body) is copied to
   an owner-only, unnamed temporary file first.
-- **SQLite has one writer at a time** (WAL too), and a run is written in one transaction,
-  so ingest waits while a run is written. On one machine that took about 18 ms per MiB
-  of bundle: 3.0 s for a 50,000-span run, 6.2 s for a 100,000-span run (327 MiB), and with
-  the 5 s busy timeout, 2 of about 2,000 ingest requests sent during that import failed
-  (`docs/benchmarks/import-sqlite-2026-11-29.md`). So the HTTP cap is 128 MiB; **import
-  very large runs into SQLite with the server stopped**, or use Postgres.
+- **SQLite has one writer at a time** (WAL too), and each run is written in one
+  transaction, so ingest waits while a run is written. **The risk is the size of the
+  largest single run**, not of the bundle: the lock is taken and released per run (a
+  bundle of many small runs lets ingest in between them). On one machine a run held it
+  about 18 ms per MiB: 3.0 s for a 50,000-span run, 6.2 s for a 100,000-span run (327
+  MiB), and with the 5 s busy timeout 2 of about 2,000 ingest requests sent during that
+  import failed (`docs/benchmarks/import-sqlite-2026-11-29.md`; measured before ingest
+  answered `503`). So the HTTP cap is 128 MiB (no run over HTTP can be larger), and
+  **import very large runs into SQLite with the server stopped**, or use Postgres.
+  `--atomic` holds the lock for the whole bundle.
+- **A write that waits out SQLite's busy timeout gets `503` with `Retry-After`** (not
+  `500`), on ingest and every other endpoint, so the SDK keeps the spans to retry (or
+  spools them) and OTLP exporters retry.
+- **One import at a time** per server process: a second `POST /v1/import` while one runs
+  gets `429` with `Retry-After`.
 
 | Setting | Default | Limit |
 | --- | --- | --- |
@@ -1279,7 +1303,7 @@ should ignore fields they don't know); a breaking change would mean `/v2`, serve
 
 | Method | Path | Permission | Description |
 | --- | --- | --- | --- |
-| `POST` | `/v1/spans` | ingest | Ingest a batch of spans (`{"spans": [...]}`). `202` with `accepted` (spans stored), `runs`, and `rejected`/`error_message` (spans not stored by [server-side redaction](#server-side-redaction-opt-in) in `reject` mode) |
+| `POST` | `/v1/spans` | ingest | Ingest a batch of spans (`{"spans": [...]}`). `202` with `accepted` (spans stored), `runs`, `rejected`/`error_message` (spans not stored by [server-side redaction](#server-side-redaction-opt-in) in `reject` mode), and `stripped_attributes` (client-sent `agentflight.import.*` attributes removed; only the [importer](#import) writes them). `503` with `Retry-After` when SQLite is locked by another write |
 | `POST` | `/v1/traces` | ingest | [OTLP/HTTP](#otlp-ingest-any-opentelemetry-agent) trace export (protobuf or JSON, optionally gzip) |
 | `GET` | `/v1/runs` | read | List runs, newest first, with token/cost/error totals. Paging: `limit` (1-500, default 50), `offset`. Filters (all must match): `status` (`running`, `ok`, `error`, `unknown`, `abandoned`), `name` (case-insensitive substring), `since_ns`/`until_ns` (run start, Unix ns), `has_errors`, `model`, `tool` (exact), `meta=key:value` (string metadata values, exact; up to 5), `parent_run_id` (the runs that run started), `has_parent` (`true`: only sub-agent runs, `false`: only top-level runs) |
 | `GET` | `/v1/runs/{run_id}` | read | One run with its events ordered by start time. Every event with payloads by default (what replay uses). `events_limit` (1-1000) and `events_offset` page the events; `payloads=false` leaves recorded payloads (messages, outputs, args, stack traces) out and lists them in each event's `omitted` |
@@ -1287,7 +1311,7 @@ should ignore fields they don't know); a breaking change would mean `/v2`, serve
 | `GET` | `/v1/runs/{base_id}/diff/{head_id}` | read | [Compare two runs](#comparing-runs) (`RunDiff.to_dict()`). `payload_diffs=false` skips text diffs. `404` for an unknown or malformed id, `413` over `AGENTFLIGHT_MAX_DIFF_SPANS`/`AGENTFLIGHT_MAX_DIFF_CHARS`, `429` with `Retry-After` when `AGENTFLIGHT_MAX_CONCURRENT_DIFFS` diffs are running, `503` if the diff worker died |
 | `GET` | `/v1/runs/{run_id}/export` | read | The run as an [AgentFlight bundle](#export) (`application/x-ndjson`, `Content-Disposition` filename `agentflight-<id>.afb.jsonl`). `with_children`, `with_replay_source` add linked runs; `apply_policy=true` applies the server's redaction policy to the exported copy (`400` without one); `gzip=true` gzips it. `404` for an unknown or malformed id; `413` if the linked runs are more than `AGENTFLIGHT_MAX_EXPORT_RUNS` |
 | `GET` | `/v1/export` | read | Every run `GET /v1/runs` would list with the same filters, as one bundle; same options as above. `413` before streaming when more than `AGENTFLIGHT_MAX_EXPORT_RUNS` runs (linked runs included) would be exported |
-| `POST` | `/v1/import` | import | [Import a bundle](#import) (body: NDJSON or gzip). `on_conflict` (`skip-identical`, `remap`, `replace` (needs delete too), `fail`), `dry_run`, `atomic`. `200` with the per-run report when every run is stored, `409` with it when some run isn't, `400` for a malformed, truncated, corrupt or newer bundle and `413` over a cap (nothing written) |
+| `POST` | `/v1/import` | import | [Import a bundle](#import) (body: NDJSON or gzip). `on_conflict` (`skip-identical`, `remap`, `replace` (needs delete too), `fail`), `dry_run`, `atomic`. `200` with the per-run report when every run is stored, `409` with it when some run isn't, `400` for a malformed, truncated, corrupt or newer bundle and `413` over a cap (nothing written), `429` with `Retry-After` while another import runs |
 | `DELETE` | `/v1/runs/{run_id}` | delete | Delete a run and all its events (`204`, or `404`) |
 | `GET` | `/health` | none | Liveness (process is up) |
 | `GET` | `/ready` | none | Readiness (database reachable and migrated); 503 otherwise |
@@ -1364,8 +1388,10 @@ docker compose down --volumes
   Deferred: a viewer badge and run-level count, a command to redact stored runs.
 - **Next:** run diff (the Python API, the HTTP endpoint, the viewer page and the
   `agentflight diff` command), export and import (`agentflight-server export|import`,
-  the HTTP endpoints), for 0.4.0. Deferred: a client-side `agentflight export|import
-  --endpoint`, a demo, overhead
+  the HTTP endpoints), for 0.4.0. Next after it: shape-validate `agentflight.replay.*`
+  attributes at ingest (ids and bounded values only), so they can't carry free text past
+  redaction. Deferred: a client-side `agentflight export|import --endpoint`, a demo,
+  overhead
   on real (non-synthetic) agent runs, and a rate limit on failed keys.
 
 ## License

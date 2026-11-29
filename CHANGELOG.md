@@ -95,26 +95,45 @@ All notable changes to AgentFlight. The HTTP API is versioned by its `/v1` prefi
     `400`/`413`).
   - Then one transaction per run (or `--atomic`/`atomic=true` for the whole bundle),
     committed after the stored copy is read back and its hash matches. Totals, event
-    columns and the run's fields are recomputed from the events; a run line that doesn't
-    match its events refuses the run.
+    columns and the run's fields are recomputed from the events and stored; where the run
+    line disagrees (e.g. a time-derived status), the run is still imported and the
+    report lists the differences in its `adjustments`.
   - The server's redaction policy is applied as at ingest (reports merged into the
     bundle's map), and the run's hash is taken after it, so a second import is
     `unchanged`.
   - A run id already stored: `--on-conflict skip-identical` (default; different content is
     a `conflict`, not written, with both hashes in the report), `replace`, `remap` (every
-    run of the bundle gets a deterministic new id) or `fail`.
+    run of the bundle gets a new id keyed on its id and `content_sha256`, not the bundle:
+    the same run with the same content is one copy from any bundle; changed content is a
+    second copy) or `fail`.
   - A span id already stored under another run (not a copy of the same run) refuses the
-    run; events are never overwritten. Runs with a NUL character are refused on Postgres.
+    run; events are never overwritten. The check runs in the run's write transaction,
+    after the insert (Postgres imports also take an advisory lock). Runs with a NUL
+    character are refused on Postgres.
+  - One import at a time per server process: a second `POST /v1/import` gets `429` with
+    `Retry-After`. The HTTP body (and CLI stdin) is held between the two passes in an
+    owner-only, unnamed temporary file, closed on every way out and bounded by the caps.
   - `--dry-run`/`dry_run=true` reports what would happen. The report lists every run as
     imported, unchanged, remapped, replaced, conflict, refused, failed or skipped, with a
     reason. CLI exit 1 (HTTP `409`) when some run isn't stored.
   - Provenance attributes `agentflight.import.bundle_id`, `agentflight.import.imported_at_ns`
     and (remapped runs) `agentflight.import.original_run_id` are added to the run span,
-    protected from redaction and left out of `content_sha256`. No migration.
+    protected from redaction and left out of `content_sha256`. Any `agentflight.import.*`
+    found in a bundle is discarded. No migration.
+- **`POST /v1/spans` responses gain `stripped_attributes` (additive):** ingest (also OTLP)
+  removes client-sent `agentflight.import.*` span attributes, which only the importer
+  writes, and reports how many.
+- **Ingest answers `503` with `Retry-After` when SQLite is locked** (a write waited out the
+  busy timeout behind another write, such as an import) instead of `500`, so the SDK
+  retries or spools the spans. Any endpoint gets the same answer for that error.
 - `agentflight.redaction.merge_reports()` merges two `agentflight.redacted` maps.
 - Design for run diff and export/import: `docs/design/run-diff-export.md`.
 
 ### Changed
+
+- **Bundle format (unstable until 0.4.0):** `content_sha256` now leaves out only the three
+  named import provenance attributes, not every `agentflight.import.*` key. Bundles
+  written before with other `agentflight.import.*` keys hash differently.
 
 - The viewer's security headers are added by a plain ASGI middleware instead of
   `@app.middleware("http")`, which ended a failed streamed response cleanly; an aborted
