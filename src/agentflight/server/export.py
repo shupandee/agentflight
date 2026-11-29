@@ -409,6 +409,10 @@ class Export:
                 self._begin_run()
                 try:
                     run_line = self._read_run(run_id, spool)
+                except bundle.BundleError as exc:
+                    # a stored value a bundle can't carry (nested deeper than
+                    # bundle.MAX_LINE_DEPTH, stored before ingest checked depth)
+                    raise ExportError(f"run {run_id} can't be exported: {exc}") from exc
                 finally:
                     session.commit()
                 yield run_line

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import re
 import time
 from collections.abc import Collection, Iterator
@@ -26,7 +25,7 @@ from sqlalchemy import (
 from sqlalchemy.orm import Session
 
 from agentflight import attributes as A
-from agentflight import diff, redaction
+from agentflight import diff, jsonsafe, redaction
 from agentflight.server.models import Event, Run
 from agentflight.server.schemas import EventOut, RunDetail, RunSummary, SpanEventIn, SpanIn
 
@@ -41,12 +40,9 @@ STATUSES = ("running", "ok", "error", "unknown", "abandoned")
 
 
 def _loads(value: Any) -> Any:
-    if isinstance(value, str):
-        try:
-            return json.loads(value)
-        except ValueError:
-            return value
-    return value
+    """A stored JSON string decoded; the string itself when it isn't JSON, is nested
+    deeper than ``jsonsafe.MAX_DEPTH``, or would decode to a lone surrogate."""
+    return jsonsafe.decode_or_keep(value)
 
 
 _CHUNK = 500  # ids per IN (...) clause
