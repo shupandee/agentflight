@@ -460,6 +460,44 @@ print(session.diverged_at)  # e.g. 0: the first model call already differed
 `python examples/replay_agent.py` records the toy agent, replays it and forks it at the
 tool step (needs the server running).
 
+### Comparing runs
+
+`agentflight.diff_runs` compares two recorded runs, for example a fork and the run it
+forked from:
+
+```python
+import agentflight
+
+base = agentflight.Recording.fetch(source_run_id).run
+head = agentflight.Recording.fetch(fork_run_id).run
+result = agentflight.diff_runs(base, head)
+print(result.status)  # "same", "different" or "not_comparable"
+for pair in result.pairs:
+    if pair.status != "same":
+        print(pair.kind, pair.name, pair.status, [c.field for c in pair.changes])
+```
+
+- **Matching:** a replay or fork is matched to its source run step by step. Any other two
+  runs are matched through the span tree: the same name and identical input first, then
+  the same name in order, then the same kind. Model calls are matched regardless of the
+  model, which is compared instead.
+- **Redacted and truncated values are never reported as equal.** The server doesn't keep
+  the originals, so two identical `[REDACTED:rule]` markers may hide different values.
+  Such values come out `unknown`, and a run with nothing else different is
+  `not_comparable`, not `same`. Only the redaction rule names and counts are compared,
+  and a value redacted on one side only is shown on neither.
+- **Timing and usage (tokens, cost) are reported but never count as a difference** by
+  themselves: a re-run with the same inputs and outputs and different token counts is
+  `same`. They are in each pair's `usage` and timing fields and in `RunDiff.info`.
+- **Limits:** by default a run may have at most 10,000 spans and 64 Mi characters of
+  stored payload (`DiffTooLarge` otherwise). Strings over 200,000 characters, or past
+  2,000,000 characters of text diffs in one diff, are reported as changed without a text
+  diff. Change these with `agentflight.DiffOptions`. The defaults come from
+  [a benchmark on one machine](docs/benchmarks/diff-caps-2026-11-29.md).
+
+An HTTP endpoint, a viewer page and an `agentflight diff` command are planned
+([design](docs/design/run-diff-export.md)).
+
 ## Failure isolation
 
 AgentFlight follows one rule: **observability must never become a dependency for
@@ -1040,7 +1078,8 @@ docker compose down --volumes
 - **Server-side redaction** (0.3.0): a TOML policy the server applies to every span
   from `/v1/spans` and OTLP before storing it, with replay refusing redacted inputs.
   Deferred: a viewer badge and run-level count, a command to redact stored runs.
-- **Next:** run diff. Deferred: a demo, overhead
+- **Next:** run diff (the Python API is on this branch; the API, viewer and CLI come
+  next), then export/import. Deferred: a demo, overhead
   on real (non-synthetic) agent runs, and a rate limit on failed keys.
 
 ## License

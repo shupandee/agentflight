@@ -35,3 +35,23 @@ def test_overhead_benchmark_runs(tmp_path: Path) -> None:
     assert all(r["runs_closed"] == r["runs_sent"] > 0 for r in http)
     assert all(v["median_spans_per_s"] > 0 for v in data["ingest"].values())
     assert "spans/s" in proc.stdout
+
+
+def test_diff_benchmark_runs(tmp_path: Path) -> None:
+    out = tmp_path / "diff.json"
+    proc = subprocess.run(
+        [sys.executable, "scripts/bench_diff.py", "--quick", "--json", str(out)],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "(one machine)" in proc.stdout and "Python: CPython" in proc.stdout
+    data = json.loads(out.read_text())
+    assert data["repeats"] == 1
+    assert all(r["ms"][0] > 0 and r["spans"] > 0 for r in data["spans"] + data["chars"])
+    assert {r["pattern"] for r in data["difflib"]} == {
+        "every 10th line changed",
+        "every line changed",
+    }
