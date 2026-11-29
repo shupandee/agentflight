@@ -11,12 +11,14 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import Engine
 
+import agentflight
 from agentflight import attributes as A
 from agentflight.diff import diff_runs
 from agentflight.server import create_app, service
 from agentflight.server.settings import Settings, parse_api_keys
+from agentflight.server.viewer.routes import CONTENT_SECURITY_POLICY
 from tests.conftest import TEST_KEY
-from tests.test_redaction import POLICY
+from tests.test_redaction import CANARY, POLICY
 
 XSS = '<script>alert("x")</script><img src=x onerror=alert(1)>'
 READ_KEY = "reader-key-0123456789abcdef0123456789"
@@ -220,3 +222,154 @@ def test_server_diff_settings_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
         with pytest.raises(RuntimeError, match=f"AGENTFLIGHT_{name} must be positive"):
             Settings.from_env().validate()
         monkeypatch.setenv(f"AGENTFLIGHT_{name}", "3")
+
+
+# --- viewer -----------------------------------------------------------------------------
+
+
+@agentflight.tool
+def lookup(query: str) -> str:
+    return f"result for {query}"
+
+
+def test_viewer_compare_with_source_link_on_replay(ui: TestClient) -> None:
+    agentflight.configure(
+        exporter=agentflight.AgentFlightExporter("http://testserver", client=ui), batch=False
+    )
+    try:
+        with agentflight.run("weather") as source:
+            lookup("paris")
+        agentflight.flush()
+        recording = agentflight.Recording.from_run(ui.get(f"/v1/runs/{source.run_id}").json())
+        with agentflight.replay(recording), agentflight.run("weather") as replayed:
+            lookup("paris")
+        agentflight.flush()
+    finally:
+        agentflight.shutdown()
+    page = ui.get(f"/ui/runs/{replayed.run_id}")
+    link = f'href="/ui/diff?base={source.run_id}&amp;head={replayed.run_id}"'
+    assert link in page.text and "Compare with source run" in page.text
+    diff = ui.get(f"/ui/diff?base={source.run_id}&head={replayed.run_id}")
+    assert diff.status_code == 200
+    assert "Compare runs" in diff.text and "replay" in diff.text
+    # a run that is not a replay has no compare link
+    assert "Compare with source run" not in ui.get(f"/ui/runs/{source.run_id}").text
+
+
+def test_viewer_diff_page_renders_redacted_as_not_comparable(redacting_ui: TestClient) -> None:
+    c = redacting_ui
+    ingest(c, BASE, [f"token {CANARY}"])
+    ingest(c, HEAD, ["token PLAINVALUE"])
+    page = c.get(f"/ui/diff?base={BASE}&head={HEAD}")
+    assert page.status_code == 200
+    assert "ds-not_comparable" in page.text and "not comparable" in page.text
+    assert "some values couldn't be compared" in page.text
+    assert CANARY not in page.text and "PLAINVALUE" not in page.text
+    panel = c.get(
+        "/ui/diff/pair",
+        params={"base": BASE, "head": HEAD, "b": sid(2), "h": sid(2)},
+        headers={"HX-Request": "true"},
+    )
+    assert panel.status_code == 200 and "<html" not in panel.text
+    assert "redacted on base" in panel.text and "neither value is shown" in panel.text
+    # both values withheld: neither the secret nor the other side's plain value
+    assert CANARY not in panel.text and "PLAINVALUE" not in panel.text
+
+
+def test_viewer_run_list_compare_form(ui: TestClient) -> None:
+    ingest(ui, BASE, ["a"])
+    ingest(ui, HEAD, ["b"])
+    page = ui.get("/ui")
+    assert '<form class="compare-pick" method="get" action="/ui/diff">' in page.text
+    for run_id in (BASE, HEAD):
+        assert f'name="base" value="{run_id}"' in page.text
+        assert f'name="head" value="{run_id}"' in page.text
+    # what the form submits
+    assert ui.get("/ui/diff", params={"base": BASE, "head": HEAD}).status_code == 200
+
+
+def test_viewer_diff_form_without_ids(ui: TestClient) -> None:
+    for params in ({}, {"base": BASE}, {"head": HEAD}):
+        page = ui.get("/ui/diff", params=params)
+        assert page.status_code == 200 and 'action="/ui/diff"' in page.text
+    assert f'name="head" value="{HEAD}"' in ui.get("/ui/diff", params={"head": HEAD}).text
+
+
+@pytest.mark.parametrize("bad", [*BAD_IDS, "d" * 32])
+def test_viewer_diff_404_for_malformed_or_unknown_ids(ui: TestClient, bad: str) -> None:
+    ingest(ui, BASE, ["a"])
+    for query in (f"base={bad}&head={BASE}", f"base={BASE}&head={bad}"):
+        page = ui.get(f"/ui/diff?{query}")
+        assert page.status_code == 404, query
+        assert "That run doesn" in page.text
+        panel = ui.get(f"/ui/diff/pair?{query}&b={sid(2)}&h={sid(2)}")
+        assert panel.status_code == 404, query
+
+
+@pytest.mark.parametrize(
+    ("b", "h"),
+    [("", ""), ("zz", ""), (sid(2) + "0", sid(2)), ("%3Cscript%3E", ""), (sid(99), sid(99))],
+)
+def test_viewer_diff_pair_404_for_bad_or_unknown_span_ids(ui: TestClient, b: str, h: str) -> None:
+    ingest(ui, BASE, ["a"])
+    ingest(ui, HEAD, ["b"])
+    resp = ui.get(f"/ui/diff/pair?base={BASE}&head={HEAD}&b={b}&h={h}")
+    assert resp.status_code == 404
+    assert "<script>" not in resp.text
+
+
+def test_viewer_diff_page_escapes_recorded_text(ui: TestClient) -> None:
+    ingest(ui, BASE, [f"before {XSS}"], name=XSS)
+    ingest(ui, HEAD, [f"after {XSS}\n{XSS}"], name=XSS)
+    page = ui.get(f"/ui/diff?base={BASE}&head={HEAD}")
+    panel = ui.get(
+        f"/ui/diff/pair?base={BASE}&head={HEAD}&b={sid(2)}&h={sid(2)}",
+        headers={"HX-Request": "true"},
+    )
+    full = ui.get(f"/ui/diff/pair?base={BASE}&head={HEAD}&b={sid(2)}&h={sid(2)}")
+    assert page.status_code == panel.status_code == full.status_code == 200
+    assert "&lt;script&gt;alert(" in page.text  # the run name
+    assert "&lt;script&gt;alert(" in panel.text and "textdiff" in panel.text
+    for resp in (page, panel, full):
+        assert "<script>alert" not in resp.text and "<img src=x" not in resp.text
+        assert ' style="' not in resp.text  # CSP: no inline style
+        assert resp.headers["Content-Security-Policy"] == CONTENT_SECURITY_POLICY
+        assert resp.headers["Cache-Control"] == "no-store"
+
+
+def test_viewer_diff_busy_and_too_large(engine: Engine) -> None:
+    with make(
+        engine, api_key=None, auth_disabled=True, max_concurrent_diffs=1, max_diff_spans=2
+    ) as c:
+        ingest(c, BASE, ["a"])
+        ingest(c, HEAD, ["a", "b"])
+        gate = c.app.state.diff_gate  # type: ignore[attr-defined]
+        with gate.slot():
+            busy = c.get(f"/ui/diff?base={BASE}&head={BASE}")
+            assert busy.status_code == 429 and busy.headers["Retry-After"] == "2"
+            assert "Busy" in busy.text
+            panel = c.get(
+                f"/ui/diff/pair?base={BASE}&head={BASE}&b={sid(2)}&h={sid(2)}",
+                headers={"HX-Request": "true"},
+            )
+            assert panel.status_code == 429 and "<html" not in panel.text
+        big = c.get(f"/ui/diff?base={BASE}&head={HEAD}")
+        assert big.status_code == 413 and "Too large to compare" in big.text
+
+
+def test_viewer_diff_needs_a_session(engine: Engine) -> None:
+    with make(engine) as c:
+        ingest(c, BASE, ["a"])
+        resp = TestClient(c.app, follow_redirects=False).get(f"/ui/diff?base={BASE}&head={BASE}")
+        assert resp.status_code == 303 and resp.headers["location"] == "/ui/login"
+
+
+def test_recording_diff_matches_server(api: TestClient) -> None:
+    ingest(api, BASE, ["one"])
+    ingest(api, HEAD, ["two"])
+    base, head = (
+        agentflight.Recording.from_run(api.get(f"/v1/runs/{r}").json()) for r in (BASE, HEAD)
+    )
+    local = json.loads(json.dumps(base.diff(head).to_dict()))
+    assert local == api.get(f"/v1/runs/{BASE}/diff/{HEAD}").json()
+    assert base.diff(base).status == "same"

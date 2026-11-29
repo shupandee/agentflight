@@ -188,6 +188,43 @@ def pretty(value: Any) -> str:
         return repr(value)
 
 
+def delta_ms(ms: float | None) -> str:
+    """A signed timing difference (head - base)."""
+    if ms is None:
+        return "—"
+    if abs(ms) < 0.0005:
+        return "0 ms"
+    return ("+" if ms >= 0 else "-") + duration(abs(ms))
+
+
+def run_value(value: Any, field: str, signed: bool = False) -> str:
+    """A run-level value or delta on the diff page, formatted for its field."""
+    if value is None or value == "":
+        return "—" if not signed else ""
+    if not isinstance(value, int | float) or isinstance(value, bool):
+        return str(value)
+    sign = "+" if signed and value > 0 else ("-" if signed and value < 0 else "")
+    magnitude = abs(value) if signed else value
+    if field.endswith("_ms"):
+        return delta_ms(value) if signed else duration(value)
+    if field.startswith("cost"):
+        return sign + cost(magnitude)
+    return sign + number(magnitude)
+
+
+def diff_line_class(line: str) -> str:
+    """CSS class for one unified-diff line."""
+    if line.startswith(("+++", "---")):
+        return "dl-file"
+    if line.startswith("@@"):
+        return "dl-hunk"
+    if line.startswith("+"):
+        return "dl-add"
+    if line.startswith("-"):
+        return "dl-del"
+    return "dl-ctx"
+
+
 FILTERS = {
     "utc": utc,
     "duration": duration,
@@ -196,4 +233,7 @@ FILTERS = {
     "cost": cost,
     "pretty": pretty,
     "qs": query_string,
+    "delta_ms": delta_ms,
+    "run_value": run_value,
+    "diff_line": diff_line_class,
 }

@@ -14,7 +14,7 @@
 <header class="top">
   <a class="brand" href="/ui">AgentFlight</a>
   <span class="ver">v{{ version }}</span>
-  <nav><a href="/ui">Runs</a></nav>
+  <nav><a href="/ui">Runs</a> <a href="/ui/diff">Compare</a></nav>
   {% if not auth_disabled and path != "/ui/login" %}
   <form class="logout" method="post" action="/ui/logout"><button type="submit">Sign out</button></form>
   {% endif %}

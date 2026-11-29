@@ -1,0 +1,72 @@
+{% extends "base.html" %}
+{% block title %}Compare · AgentFlight{% endblock %}
+{% block main %}
+<p class="crumbs"><a href="/ui">Runs</a> / Compare</p>
+<section class="run-head diff-head">
+  <h1>Compare runs <span class="diff-status ds-{{ status }}">{{ status | replace("_", " ") }}</span></h1>
+  <dl class="diff-sides">
+    <div><dt>Base</dt><dd><a href="/ui/runs/{{ d.base_id }}">{{ names[d.base_id] or "(unnamed)" }}</a> <span class="id">{{ d.base_id }}</span></dd></div>
+    <div><dt>Head</dt><dd><a href="/ui/runs/{{ d.head_id }}">{{ names[d.head_id] or "(unnamed)" }}</a> <span class="id">{{ d.head_id }}</span></dd></div>
+    <div><dt>Pairing</dt><dd>{{ d.pairing | replace("_", " ") }}</dd></div>
+  </dl>
+  <p class="diff-counts">
+    {% for s in ("changed", "added", "removed", "unknown", "same") %}
+    <span class="pst pst-{{ s }}">{{ counts[s] | number }} {{ "not comparable" if s == "unknown" else s }}</span>
+    {% endfor %}
+  </p>
+  {% if status == "not_comparable" %}
+  <p class="note">Nothing that could be compared differs, but some values couldn't be compared (redacted or truncated on one or both sides), so these runs are not shown as the same.</p>
+  {% endif %}
+  {% if d.warnings %}
+  <ul class="note diff-warnings">{% for w in d.warnings %}<li>{{ w }}</li>{% endfor %}</ul>
+  {% endif %}
+  {% if d.run or d.info or d.run_changes %}
+  <table class="diff-run">
+    <thead><tr><th>Run field</th><th class="num">Base</th><th class="num">Head</th><th class="num">Change</th></tr></thead>
+    <tbody>
+    {% for field, v in d.run.items() %}
+      <tr class="pst-changed"><td>{{ field }}</td><td class="num">{{ v.base | run_value(field) }}</td><td class="num">{{ v.head | run_value(field) }}</td><td class="num">{{ v.get("delta") | run_value(field, True) }}</td></tr>
+    {% endfor %}
+    {% for c in d.run_changes %}
+      <tr class="pst-{{ c.status }}"><td>{{ c.field }}</td><td colspan="3">{{ c.reason }}{% if c.paths %}: {% for p in c.paths %}<code>{{ p }}</code>{% if not loop.last %}, {% endif %}{% endfor %}{% endif %}</td></tr>
+    {% endfor %}
+    {% for field, v in d.info.items() %}
+      <tr class="info"><td>{{ field }} <span class="muted">(informational)</span></td><td class="num">{{ v.base | run_value(field) }}</td><td class="num">{{ v.head | run_value(field) }}</td><td class="num">{{ v.get("delta") | run_value(field, True) }}</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+</section>
+<div class="run-body">
+  <section class="timeline">
+    <h2>Spans</h2>
+    <p class="muted">{% if show_all %}All {{ d.pairs | length | number }} pairs. <a href="/ui/diff?{{ {'base': d.base_id, 'head': d.head_id} | qs }}">Show differences only</a>{% else %}{{ pairs | length | number }} of {{ d.pairs | length | number }} pairs differ or can't be compared. <a href="/ui/diff?{{ {'base': d.base_id, 'head': d.head_id} | qs(show='all') }}">Show all pairs</a>{% endif %}</p>
+    {% if pairs %}
+    <table class="events diff-pairs">
+      <thead><tr><th>Status</th><th>Kind</th><th>Span</th><th>Changed</th><th class="num">Duration Δ</th></tr></thead>
+      <tbody>
+      {% for p in pairs %}
+      <tr class="pst-{{ p.status }}">
+        <td><span class="pst pst-{{ p.status }}">{{ "not comparable" if p.status == "unknown" else p.status }}</span></td>
+        <td><span class="kind kind-{{ p.kind }}">{{ p.kind }}</span></td>
+        <td>
+          <div class="tree d{{ [p.depth, 12] | min }}">
+          {% if p.depth %}<span class="elbow" aria-hidden="true">└</span>{% endif %}
+          <button type="button" class="link" hx-get="/ui/diff/pair?{{ {'base': d.base_id, 'head': d.head_id, 'b': p.base_span_id or '', 'h': p.head_span_id or ''} | qs }}" hx-target="#detail">{{ p.name }}</button>
+          {% if p.replay_step is not none %}<span class="replayed">step {{ p.replay_step }}</span>{% endif %}
+          {% if p.subtree_size > 1 %}<span class="muted">({{ p.subtree_size | number }} spans)</span>{% endif %}
+          </div>
+        </td>
+        <td>{% for c in p.changes %}<code class="chg pst-{{ c.status }}">{{ c.field }}</code> {% endfor %}{% if p.usage %}<span class="muted">usage</span>{% endif %}</td>
+        <td class="num">{{ p.duration_delta_ms | delta_ms }}</td>
+      </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    {% endif %}
+  </section>
+  <aside id="detail" class="detail" aria-live="polite">
+    <p class="muted">Select a span to see what changed.</p>
+  </aside>
+</div>
+{% endblock %}
