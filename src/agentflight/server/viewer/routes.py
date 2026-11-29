@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import secrets
 import time
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Annotated, Any
 from urllib.parse import parse_qs, urlparse
@@ -14,6 +14,8 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from jinja2 import Environment, FileSystemLoader, StrictUndefined
 from sqlalchemy.orm import Session
+from starlette.datastructures import MutableHeaders
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from agentflight import __version__, diff
 from agentflight.server import diffing, service
@@ -395,6 +397,36 @@ def diff_pair_panel(
     )
 
 
+class ViewerHeaders:
+    """Adds the viewer's security headers (and ``Cache-Control: no-store`` on pages) to
+    responses under ``/ui``.
+
+    A plain ASGI middleware rather than ``@app.middleware("http")``: that one re-wraps
+    streamed bodies and ends them cleanly even when the stream fails, which would hide an
+    aborted export from the client."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        path = scope.get("path", "") if scope["type"] == "http" else ""
+        if not (path == "/ui" or path.startswith("/ui/")):
+            await self.app(scope, receive, send)
+            return
+
+        async def with_headers(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                headers = MutableHeaders(scope=message)
+                headers.update(SECURITY_HEADERS)
+                if not path.startswith("/ui/static/"):
+                    # Pages show recorded payloads; keep them out of shared caches and
+                    # history.
+                    headers["Cache-Control"] = "no-store"
+            await send(message)
+
+        await self.app(scope, receive, with_headers)
+
+
 def install_viewer(app: FastAPI, settings: Settings) -> None:
     if settings.session_secret:
         secret = settings.session_secret.encode()
@@ -414,17 +446,7 @@ def install_viewer(app: FastAPI, settings: Settings) -> None:
             return Response(status_code=401, headers={"HX-Redirect": LOGIN_PATH})
         return RedirectResponse(LOGIN_PATH, status_code=303)
 
-    @app.middleware("http")
-    async def viewer_headers(
-        request: Request, call_next: Callable[[Request], Awaitable[Response]]
-    ) -> Response:
-        response = await call_next(request)
-        if request.url.path == "/ui" or request.url.path.startswith("/ui/"):
-            response.headers.update(SECURITY_HEADERS)
-            if not request.url.path.startswith("/ui/static/"):
-                # Pages show recorded payloads; keep them out of shared caches and history.
-                response.headers["Cache-Control"] = "no-store"
-        return response
+    app.add_middleware(ViewerHeaders)
 
     app.include_router(router)
     app.mount("/ui/static", StaticFiles(directory=HERE / "static"), name="viewer-static")

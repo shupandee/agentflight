@@ -548,6 +548,41 @@ def _truncated_keys(attributes: dict[str, Any]) -> set[str]:
     return set(doc) if isinstance(doc, dict) else set()
 
 
+def _report(value: Any) -> dict[str, Any]:
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            return {}
+    return value if isinstance(value, dict) else {}
+
+
+def merge_reports(existing: Any, new: Any) -> str | None:
+    """Merge two ``agentflight.redacted`` maps (JSON strings or dicts) into one JSON string.
+
+    Entries of ``existing`` are kept; an entry in both gets the union of the rules (in
+    order, existing first), the sum of the counts, and ``dropped``/``over_cap`` if either
+    has it. ``None`` when both are empty. Used when a policy is applied to already stored
+    data (export-time redaction, import), where :func:`redact_span_parts` alone would
+    replace the stored map with its own.
+    """
+    merged: dict[str, Any] = {}
+    for source in (_report(existing), _report(new)):
+        for label, info in source.items():
+            if not isinstance(info, dict):
+                continue
+            entry = merged.setdefault(label, {"rules": [], "count": 0})
+            for rule in info.get("rules", []):
+                if rule not in entry["rules"]:
+                    entry["rules"].append(rule)
+            count = info.get("count", 0)
+            entry["count"] += count if isinstance(count, int) else 0
+            for flag in ("dropped", "over_cap"):
+                if info.get(flag):
+                    entry[flag] = True
+    return json.dumps(merged, separators=(",", ":")) if merged else None
+
+
 def redact_span_parts(
     policy: Policy,
     attributes: dict[str, Any],

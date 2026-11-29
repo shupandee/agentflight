@@ -1,6 +1,6 @@
 # Run diff and export/import: design
 
-Status: approved (2026-11-29). All 12 open questions are resolved (§6). PR 1, the diff core (`agentflight.diff`), implements §1.2 to §1.4 and the limits in §1.3; the API, viewer and CLI (§1.6) and export/import (§2) come in later PRs.
+Status: approved (2026-11-29). The bundle format (§2.1) is unstable until 0.4.0. All 12 open questions are resolved (§6). PR 1, the diff core (`agentflight.diff`), implements §1.2 to §1.4 and the limits in §1.3; PR 2 the API, viewer and CLI (§1.6); PR 3 the bundle format and export (§2.1 to §2.3, §2.5 export side, §2.6 export commands). Import (§2.4, the rest of §2.5 to §2.7) comes in PR 4.
 Written against v0.3.0 (`64f08a8`).
 
 ## 0. What the code gives us today (and what this design builds on)
@@ -170,7 +170,7 @@ The bundle is `*.afb.jsonl`, optionally gzipped (`.afb.jsonl.gz`, detected by ma
 
 ### 2.5 Size limits and streaming
 
-- **Export:** the server streams `StreamingResponse` / NDJSON, reading events with `yield_per` in `(start_time_ns, span_id)` order. Memory is bounded by one chunk, not one run. There is no size cap on export beyond the selection. `--max-runs` (CLI) and `limit` (API, default and maximum matching `GET /v1/runs`) prevent accidental full-database dumps over HTTP.
+- **Export:** the server streams `StreamingResponse` / NDJSON, reading events with `yield_per` in `(start_time_ns, span_id)` order. Memory is bounded by one chunk, not one run. There is no size cap on export beyond the selection. `--max-runs` (CLI) and `AGENTFLIGHT_MAX_EXPORT_RUNS` (API; as built, replacing the `limit` first planned) prevent accidental full-database dumps; see §5, PR 3.
 - **Import:**
   - **Gzip (and plain) input is read as a stream with caps,** on both the CLI and the API:
     - a total *decompressed* byte cap (`AGENTFLIGHT_MAX_IMPORT_BYTES`, CLI `--max-bytes`), counted while decompressing;
@@ -317,6 +317,12 @@ Each PR has its own CHANGELOG entry and README section; behaviour changes are li
    - **Memory gate:** PR 2 measures the server's peak memory for loading and diffing two runs at the caps (one machine, labelled so). **PR 2 does not merge with the 64 Mi-character default unmeasured.** The server default may be lower than the library default (`DiffOptions.max_chars`). Done: `docs/benchmarks/diff-memory-2026-11-29.md` (`scripts/bench_diff_memory.py`, SQLite and Postgres). Two 64 Mi runs added about 203 to 278 MiB per diff (1,001 and 10,001 spans); the server default is 32 Mi (about 106 to 182 MiB per diff measured), with 2 concurrent diffs.
    - **Concurrency:** a small limit on concurrent diffs (`AGENTFLIGHT_MAX_CONCURRENT_DIFFS`), returning 429 with `Retry-After` when it is full, so a few large diffs can't exhaust server memory.
 3. **Bundle format and export:** format module (`agentflight/bundle.py`, pure: writer, reader, hashing, validation), `redaction.merge_reports()`, `agentflight-server export`, and the `GET /v1/runs/{id}/export` and `GET /v1/export` endpoints.
+   - As built (after review): the run line comes before its events but carries their count and hash, so export reads each run twice (hash, then write), both inside **one read transaction per run**: REPEATABLE READ on Postgres, an explicit deferred `BEGIN` on SQLite. No transaction spans the whole export. A run's lines are spooled (8 MiB in memory, then a temp file) and sent after its transaction ends, so a slow client never holds a transaction or SQLite's read lock. A hash mismatch between the passes is still checked ("run changed during export, retry") as a safety net. On SQLite's default journal, writers wait while one run is read (about 0.7 s for a 10,000-span, 32 Mi run on one machine; the busy timeout is 5 s).
+   - Linked runs (`--with-children`, `--with-replay-source`) are followed repeatedly until nothing new is found, both kinds from every added run. They count toward the cap: the CLI's `--max-runs` (default 1,000; the error gives the number matched and the flag) and the server's `AGENTFLIGHT_MAX_EXPORT_RUNS` (default 500) for `GET /v1/export`, which is refused with 413 before streaming. Explicit run ids are not capped; the runs they pull in are. `GET /v1/export` has no `limit`/`offset` (changed from the plan above): it exports every matching run, under the cap.
+   - Canonical hashing writes every integral float as an integer (by its shortest decimal form, so `1e300` is 10^300, as JSONB keeps it) and `-0.0` as `0`, and refuses NaN/Infinity, so SQLite and Postgres hash the same. `--since` is inclusive and `--until` exclusive, on the run's start time. The API sets `Content-Type` and a `Content-Disposition` filename. An export that fails mid-stream (reject-mode redaction) ends the HTTP response without the final chunk.
+   - **The bundle format is unstable until 0.4.0.**
+   - **For PR 4, a stated rule for "same run id, different content hash":** the usual cause is a run exported while still open (or one that kept receiving spans), then exported again later. Proposed rule: under the default `skip-identical` the import reports `conflict`, writes nothing for that run, and exits non-zero, with both hashes and both runs' `status`/`last_seen_ns`/`event_count` in the report so the cause is visible; the bundle header and run line say whether the run was still `running` when exported. `replace` (with `delete`) takes the bundle's copy; `remap` keeps both. No automatic "newer wins", because the stored copy may be the more complete one.
+   - The reader's validation tests are named `test_read_*` here (truncated, checksum, newer schema, unknown keys, size caps); the `test_import_*` tests in §4 come with import in PR 4.
 4. **Import:** `service.import_runs`, conflict policies, remapping, target-policy application, limits and NUL check, `agentflight-server import`, `POST /v1/import`, the new protected attributes, and the round-trip tests.
 5. **(Optional)** client-side `agentflight export/import --endpoint`.
 

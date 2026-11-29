@@ -11,15 +11,15 @@ from typing import Annotated, Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from sqlalchemy import Engine, text
 from sqlalchemy.exc import IntegrityError, InterfaceError, OperationalError
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
-from agentflight import __version__, diff
+from agentflight import __version__, bundle, diff
 from agentflight.redaction import Policy, PolicyError
-from agentflight.server import diffing, otlp, service
+from agentflight.server import diffing, export, otlp, service
 from agentflight.server.auth import RedactingFilter, authorize, require
 from agentflight.server.db import make_engine, session_factory
 from agentflight.server.limits import BodySizeLimit, PayloadTooLarge, check_spans
@@ -60,6 +60,40 @@ def parse_meta(raw: list[str]) -> tuple[tuple[str, str], ...]:
     return tuple(out)
 
 
+def run_filters(
+    status: Annotated[RunStatus | None, Query()] = None,
+    name: Annotated[str | None, Query(max_length=255, description=NAME_HELP)] = None,
+    since_ns: Annotated[int | None, Query(description="started at or after (Unix ns)")] = None,
+    until_ns: Annotated[int | None, Query(description="started before (Unix ns)")] = None,
+    has_errors: bool | None = None,
+    model: Annotated[str | None, Query(max_length=255)] = None,
+    tool: Annotated[str | None, Query(max_length=255)] = None,
+    meta: Annotated[list[str] | None, Query(max_length=5, description=META_HELP)] = None,
+    parent_run_id: Annotated[
+        str | None,
+        Query(pattern=r"^[0-9a-f]{32}$", description="only sub-agent runs started by this run"),
+    ] = None,
+    has_parent: Annotated[
+        bool | None,
+        Query(description="true: only sub-agent runs; false: only top-level runs"),
+    ] = None,
+) -> service.RunFilters:
+    """The run list filters (query parameters of ``GET /v1/runs`` and ``GET /v1/export``)."""
+    return service.RunFilters(
+        status=status,
+        name=name,
+        since_ns=since_ns,
+        until_ns=until_ns,
+        has_errors=has_errors,
+        model=model,
+        tool=tool,
+        metadata=parse_meta(meta or []),
+        parent_run_id=parent_run_id,
+        has_parent=has_parent,
+    )
+
+
+FiltersDep = Annotated[service.RunFilters, Depends(run_filters)]
 CanIngest = Depends(require(Permission.INGEST))
 CanRead = Depends(require(Permission.READ))
 CanDelete = Depends(require(Permission.DELETE))
@@ -93,10 +127,14 @@ def create_app(engine: Engine | None = None, settings: Settings | None = None) -
             logger.addFilter(_LOG_FILTER)
 
     policy: Policy | None = None
+    export_policy: export.ExportPolicy | None = None
     if settings.redaction_file:
         try:
-            policy = Policy.from_file(settings.redaction_file, on_error=settings.redaction_on_error)
-        except PolicyError as exc:
+            export_policy = export.ExportPolicy.from_file(
+                settings.redaction_file, on_error=settings.redaction_on_error
+            )
+            policy = export_policy.policy
+        except (PolicyError, OSError) as exc:
             raise RuntimeError(f"AGENTFLIGHT_REDACTION_FILE: {exc}") from exc
         logging.getLogger("agentflight").info(
             "server-side redaction on: %d rule(s) from %s",
@@ -222,37 +260,10 @@ def create_app(engine: Engine | None = None, settings: Settings | None = None) -
     @app.get("/v1/runs", response_model=RunList, dependencies=[CanRead])
     def list_runs(
         session: SessionDep,
+        filters: FiltersDep,
         limit: Annotated[int, Query(ge=1, le=500)] = 50,
         offset: Annotated[int, Query(ge=0)] = 0,
-        status: Annotated[RunStatus | None, Query()] = None,
-        name: Annotated[str | None, Query(max_length=255, description=NAME_HELP)] = None,
-        since_ns: Annotated[int | None, Query(description="started at or after (Unix ns)")] = None,
-        until_ns: Annotated[int | None, Query(description="started before (Unix ns)")] = None,
-        has_errors: bool | None = None,
-        model: Annotated[str | None, Query(max_length=255)] = None,
-        tool: Annotated[str | None, Query(max_length=255)] = None,
-        meta: Annotated[list[str] | None, Query(max_length=5, description=META_HELP)] = None,
-        parent_run_id: Annotated[
-            str | None,
-            Query(pattern=r"^[0-9a-f]{32}$", description="only sub-agent runs started by this run"),
-        ] = None,
-        has_parent: Annotated[
-            bool | None,
-            Query(description="true: only sub-agent runs; false: only top-level runs"),
-        ] = None,
     ) -> RunList:
-        filters = service.RunFilters(
-            status=status,
-            name=name,
-            since_ns=since_ns,
-            until_ns=until_ns,
-            has_errors=has_errors,
-            model=model,
-            tool=tool,
-            metadata=parse_meta(meta or []),
-            parent_run_id=parent_run_id,
-            has_parent=has_parent,
-        )
         runs, total = service.list_runs(
             session,
             limit=limit,
@@ -314,6 +325,98 @@ def create_app(engine: Engine | None = None, settings: Settings | None = None) -
         except diffing.DiffFailed as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
         return Response(body, media_type="application/json")
+
+    def too_many_runs(exc: export.TooManyRuns) -> HTTPException:
+        return HTTPException(
+            status_code=413,
+            detail=f"{exc.describe(f'the server export cap of {exc.cap:,} runs')} "
+            "(AGENTFLIGHT_MAX_EXPORT_RUNS); "
+            + ("narrow the filters (e.g. since_ns/until_ns), " if exc.matched is not None else "")
+            + "raise AGENTFLIGHT_MAX_EXPORT_RUNS, or use `agentflight-server export` on the "
+            "database",
+        )
+
+    def export_response(
+        run_ids: list[str], apply_policy: bool, compress: bool, filename: str
+    ) -> StreamingResponse:
+        if apply_policy and export_policy is None:
+            raise HTTPException(
+                status_code=400,
+                detail="apply_policy=true needs a server redaction policy "
+                "(AGENTFLIGHT_REDACTION_FILE); none is loaded",
+            )
+
+        def lines() -> Iterator[bytes]:
+            with app.state.sessions() as session:
+                yield from export.Export(
+                    session,
+                    run_ids,
+                    policy=export_policy if apply_policy else None,
+                    max_chars=settings.max_attribute_chars,
+                )
+
+        body: Iterator[bytes] = bundle.gzipped(lines()) if compress else lines()
+        name = filename + bundle.SUFFIX + (".gz" if compress else "")
+        return StreamingResponse(
+            body,
+            media_type="application/gzip" if compress else bundle.MEDIA_TYPE,
+            headers={
+                "Content-Disposition": f'attachment; filename="{name}"',
+                "Cache-Control": "no-store",
+            },
+        )
+
+    @app.get("/v1/runs/{run_id}/export", dependencies=[CanRead])
+    def export_run(
+        run_id: str,
+        session: SessionDep,
+        with_children: bool = False,
+        with_replay_source: bool = False,
+        apply_policy: bool = False,
+        gzip: bool = False,
+    ) -> StreamingResponse:
+        """One run as an AgentFlight bundle (``application/x-ndjson``; ``gzip=true`` for a
+        gzipped file). Values are exported as stored; ``apply_policy=true`` applies the
+        server's redaction policy to the exported copy only. Linked runs only with
+        ``with_children``/``with_replay_source``. 404 for a malformed or unknown id."""
+        try:
+            ids = export.select_runs(
+                session,
+                [run_id],
+                with_children=with_children,
+                with_replay_source=with_replay_source,
+                max_runs=settings.max_export_runs,
+            )
+        except export.RunNotFound as exc:
+            raise HTTPException(status_code=404, detail="run not found") from exc
+        except export.TooManyRuns as exc:
+            raise too_many_runs(exc) from exc
+        return export_response(ids, apply_policy, gzip, f"agentflight-{run_id}")
+
+    @app.get("/v1/export", dependencies=[CanRead])
+    def export_runs(
+        session: SessionDep,
+        filters: FiltersDep,
+        with_children: bool = False,
+        with_replay_source: bool = False,
+        apply_policy: bool = False,
+        gzip: bool = False,
+    ) -> StreamingResponse:
+        """Every run matching the ``GET /v1/runs`` filters (newest first), plus linked
+        runs if asked for, as one bundle. 413 before anything is sent when that is more
+        than AGENTFLIGHT_MAX_EXPORT_RUNS runs (linked runs count)."""
+        try:
+            ids = export.select_runs(
+                session,
+                filters=filters,
+                with_children=with_children,
+                with_replay_source=with_replay_source,
+                abandoned_before_ns=settings.abandoned_before_ns(time.time_ns()),
+                max_runs=settings.max_export_runs,
+            )
+        except export.TooManyRuns as exc:
+            raise too_many_runs(exc) from exc
+        return export_response(ids, apply_policy, gzip, "agentflight-export")
 
     @app.get("/v1/runs/{run_id}/events/{span_id}", response_model=EventOut, dependencies=[CanRead])
     def get_event(run_id: str, span_id: str, session: SessionDep) -> EventOut:
