@@ -53,7 +53,8 @@ REDACTED_ATTR = "agentflight.redacted"  # same key as agentflight.redaction.REDA
 
 PairStatus = Literal["same", "changed", "added", "removed", "unknown"]
 ChangeStatus = Literal["changed", "unknown"]
-Pairing = Literal["replay", "fork", "generic"]
+# "same_run": base and head are the same stored run (see :func:`same_run`)
+Pairing = Literal["replay", "fork", "generic", "same_run"]
 
 # Payload fields compared per kind: (inputs, outputs). Inputs also drive pass (a).
 INPUT_KEYS: dict[str, tuple[str, ...]] = {
@@ -186,6 +187,10 @@ class RunDiff:
     # Same shape as ``run``, never a difference by itself: duration and the run's token
     # and cost totals
     info: dict[str, dict[str, Any]] = _field(default_factory=dict)
+    # Sides whose run hadn't finished when compared: side -> "running" or "abandoned".
+    # Spans may still arrive (running), or the run never ended (abandoned); either way
+    # the result describes the run so far. Each one is also in ``warnings``.
+    unfinished: dict[str, str] = _field(default_factory=dict)
 
     def counts(self) -> dict[str, int]:
         out = {s: 0 for s in ("same", "changed", "added", "removed", "unknown")}
@@ -768,6 +773,8 @@ def diff_runs(
     options = options or DiffOptions()
     check_limits(base, options, "base")
     check_limits(head, options, "head")
+    if base is head:
+        return same_run(base)
     token = _difflib_left.set(options.max_difflib_total_chars)
     try:
         return _diff(base, head, options)
@@ -775,10 +782,44 @@ def diff_runs(
         _difflib_left.reset(token)
 
 
+def unfinished_state(run: Mapping[str, Any]) -> str | None:
+    """``"running"`` or ``"abandoned"`` if the run hadn't finished, else None. A document
+    without a status or end time (an old saved file) is not flagged."""
+    status = run.get("status")
+    if status in ("running", "abandoned"):
+        return str(status)
+    if "end_time_ns" in run and run.get("end_time_ns") is None and status is None:
+        return "running"
+    return None
+
+
+def _unfinished(
+    base: Mapping[str, Any], head: Mapping[str, Any], warnings: list[str]
+) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for side, run in (("base", base), ("head", head)):
+        state = unfinished_state(run)
+        if state is None:
+            continue
+        out[side] = state
+        if state == "running":
+            warnings.append(
+                f"{side} run is still running (no run end recorded yet); spans may still "
+                "arrive, so this compares the run so far"
+            )
+        else:
+            warnings.append(
+                f"{side} run never finished (abandoned: no run end and no new spans for a "
+                "while); this compares what was recorded"
+            )
+    return out
+
+
 def _diff(base: Mapping[str, Any], head: Mapping[str, Any], options: DiffOptions) -> RunDiff:
     bt, ht = _Tree(base), _Tree(head)
     base_id, head_id = str(base.get("id")), str(head.get("id"))
     warnings: list[str] = []
+    unfinished = _unfinished(base, head, warnings)
     for side, run, tree in (("base", base, bt), ("head", head, ht)):
         dropped = int(run.get("dropped_spans") or 0)
         if dropped > 0:
@@ -942,7 +983,85 @@ def _diff(base: Mapping[str, Any], head: Mapping[str, Any], options: DiffOptions
     if meta_change is not None:
         run_changes.append(meta_change)
 
-    return RunDiff(base_id, head_id, pairing, run_fields, run_changes, pairs, warnings, info)
+    return RunDiff(
+        base_id, head_id, pairing, run_fields, run_changes, pairs, warnings, info, unfinished
+    )
+
+
+def same_run(run: Mapping[str, Any]) -> RunDiff:
+    """The diff of a run with itself, without comparing values: every span is paired with
+    itself as ``same``, and the result is ``same``, redacted and truncated values
+    included (they are the same stored values). Works on a payload-free document, so the
+    server answers ``GET /v1/runs/{id}/diff/{id}`` without loading payloads.
+    """
+    tree = _Tree(run)
+    run_id = str(run.get("id"))
+    warnings: list[str] = ["base and head are the same run; it was not compared value by value"]
+    unfinished = _unfinished(run, run, warnings)
+    if "base" in unfinished:  # one warning for one run
+        warnings = [w for w in warnings if not w.startswith("head run ")]
+    pairs: list[Pair] = []
+    stack: list[tuple[str, int]] = [(sid, 0) for sid in reversed(tree.children.get(None, []))]
+    while stack:
+        sid, depth = stack.pop()
+        span = tree.spans[sid]
+        pair = Pair(sid, sid, span.kind, span.name, "same", "same_run", depth)
+        if span.end is not None:
+            pair.duration_delta_ms = 0.0
+        pair.start_offset_delta_ms = 0.0
+        pairs.append(pair)
+        stack.extend((c, depth + 1) for c in reversed(tree.children.get(sid, [])))
+    return RunDiff(run_id, run_id, "same_run", {}, [], pairs, warnings, {}, unfinished)
+
+
+def diff_pair(
+    base_event: Mapping[str, Any] | None,
+    head_event: Mapping[str, Any] | None,
+    options: DiffOptions | None = None,
+    *,
+    base_run_start: int | None = None,
+    head_run_start: int | None = None,
+) -> Pair:
+    """Compare one span of each run (two events with payloads, as in a run document),
+    with the same rules as :func:`diff_runs` uses for a matched pair, without matching
+    the rest of the runs. With one event None, the other is reported added or removed.
+
+    The result equals the whole-run diff's pair for the same two spans, except for what
+    only whole-run matching knows: ``match`` and ``depth`` (left None and 0),
+    ``replay_step`` and ``replay_source`` (set only when the runs are paired as a replay
+    or fork; left None), and ``subtree_size`` of an added or removed span (left 1).
+    """
+    if base_event is None and head_event is None:
+        raise ValueError("diff_pair needs at least one event")
+    options = options or DiffOptions()
+    if base_event is None or head_event is None:
+        event = head_event if base_event is None else base_event
+        assert event is not None
+        tree = _Tree({"events": [event]})
+        span = next(iter(tree.spans.values()))
+        side_base = head_event is None
+        return Pair(
+            span.id if side_base else None,
+            None if side_base else span.id,
+            span.kind,
+            span.name,
+            "removed" if side_base else "added",
+            None,
+        )
+    bt = _Tree({"events": [base_event], "start_time_ns": base_run_start})
+    ht = _Tree({"events": [head_event], "start_time_ns": head_run_start})
+    if base_run_start is None:
+        bt.run_start = None
+    if head_run_start is None:
+        ht.run_start = None
+    b, h = next(iter(bt.spans.values())), next(iter(ht.spans.values()))
+    pair = Pair(b.id, h.id, h.kind, h.name, "same", None)
+    token = _difflib_left.set(options.max_difflib_total_chars)
+    try:
+        _compare_pair(pair, b, h, bt, ht, options)
+    finally:
+        _difflib_left.reset(token)
+    return pair
 
 
 def iter_strings(value: Any) -> Iterator[str]:

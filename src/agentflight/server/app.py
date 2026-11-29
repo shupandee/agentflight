@@ -5,7 +5,8 @@ from __future__ import annotations
 import logging
 import re
 import time
-from collections.abc import Iterator, Mapping
+from collections.abc import AsyncIterator, Iterator, Mapping
+from contextlib import asynccontextmanager
 from typing import Annotated, Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
@@ -103,7 +104,12 @@ def create_app(engine: Engine | None = None, settings: Settings | None = None) -
             settings.redaction_file,
         )
 
-    app = FastAPI(title="AgentFlight", version=__version__)
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        yield
+        app.state.diff_runner.close()
+
+    app = FastAPI(title="AgentFlight", version=__version__, lifespan=lifespan)
     app.state.settings = settings
     app.state.redaction = policy
     app.state.diff_gate = diffing.DiffGate(settings.max_concurrent_diffs)
@@ -121,6 +127,7 @@ def create_app(engine: Engine | None = None, settings: Settings | None = None) -
     app.add_middleware(BodySizeLimit, max_bytes=settings.max_body_bytes)
     app.state.engine = engine or make_engine()
     app.state.sessions = session_factory(app.state.engine)
+    app.state.diff_runner = diffing.DiffRunner(app.state.engine, settings)
 
     @app.get("/health")
     def health() -> dict[str, str]:
@@ -278,19 +285,21 @@ def create_app(engine: Engine | None = None, settings: Settings | None = None) -
     @app.get("/v1/runs/{base_id}/diff/{head_id}", dependencies=[CanRead])
     def diff_runs(
         base_id: str, head_id: str, session: SessionDep, payload_diffs: bool = True
-    ) -> JSONResponse:
+    ) -> Response:
         """Compare two stored runs (base → head). 404 if either id is malformed or not
         stored, 413 if either run is over AGENTFLIGHT_MAX_DIFF_SPANS or
         AGENTFLIGHT_MAX_DIFF_CHARS (checked before loading payloads), 429 with Retry-After
         if AGENTFLIGHT_MAX_CONCURRENT_DIFFS diffs are already running."""
         try:
-            result = diffing.diff_by_id(
+            body = diffing.diff_by_id(
                 session,
                 settings,
                 app.state.diff_gate,
                 base_id,
                 head_id,
                 payload_diffs=payload_diffs,
+                runner=app.state.diff_runner,
+                as_json=True,
             )
         except service.DiffRunNotFound as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -302,7 +311,9 @@ def create_app(engine: Engine | None = None, settings: Settings | None = None) -
                 detail=str(exc),
                 headers={"Retry-After": str(diffing.RETRY_AFTER_SECONDS)},
             ) from exc
-        return JSONResponse(result.to_dict())
+        except diffing.DiffFailed as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        return Response(body, media_type="application/json")
 
     @app.get("/v1/runs/{run_id}/events/{span_id}", response_model=EventOut, dependencies=[CanRead])
     def get_event(run_id: str, span_id: str, session: SessionDep) -> EventOut:

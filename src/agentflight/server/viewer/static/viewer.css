@@ -137,7 +137,7 @@ code.chg { padding: 0 4px; border-radius: 4px; font-size: 12px; }
 .redaction { margin-right: 8px; }
 .compare-form { display: flex; flex-wrap: wrap; gap: 10px; align-items: end; margin: 10px 0; }
 .compare-form input { width: 300px; font-family: ui-monospace, monospace; }
-th.pick, td.pick { width: 44px; text-align: center; }
+th.pick, td.pick { width: 120px; white-space: nowrap; }
 .compare-bar { margin: 8px 0; }
 a.compare { font-weight: 600; }
 .top nav a + a { margin-left: 12px; }

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from collections.abc import Iterator
 
@@ -16,6 +17,10 @@ def database_url() -> str:
     return os.environ.get("AGENTFLIGHT_DATABASE_URL", DEFAULT_URL)
 
 
+def _json_dumps(value: object) -> str:
+    return json.dumps(value, ensure_ascii=False)
+
+
 def make_engine(url: str | None = None) -> Engine:
     url = url or database_url()
     if url.startswith("sqlite"):
@@ -23,6 +28,9 @@ def make_engine(url: str | None = None) -> Engine:
             "connect_args": {"check_same_thread": False},
             # Database errors are logged; their SQL parameters are recorded payloads.
             "hide_parameters": True,
+            # Store characters, not \uXXXX escapes, as Postgres JSONB does: the run diff
+            # limit counts characters of stored JSON text the same way on both.
+            "json_serializer": _json_dumps,
         }
         if url in ("sqlite://", "sqlite:///:memory:"):
             kwargs["poolclass"] = StaticPool

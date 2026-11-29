@@ -75,3 +75,20 @@ def test_diff_memory_benchmark_runs(tmp_path: Path) -> None:
     (sample,) = row["samples"]
     assert sample["status"] == "different" and sample["peak_add_mib"] >= 0
     assert sample["response_bytes"] > 0
+
+
+def test_diff_ingest_benchmark_runs(tmp_path: Path) -> None:
+    out = tmp_path / "ingest.json"
+    proc = subprocess.run(
+        [sys.executable, "scripts/bench_diff_ingest.py", "--quick", "--json", str(out)],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "(one machine)" in proc.stdout and "worker processes" in proc.stdout
+    (row,) = json.loads(out.read_text())["rows"]
+    assert len(row["baseline_ms"]) == len(row["under_diff_ms"]) == 20
+    assert len(row["diff_ms"]) >= 2 and set(row["diff_codes"]) == {200}
+    assert len(row["self_diff_ms"]) == 5

@@ -29,6 +29,13 @@ class FilterForm:
     filters: service.RunFilters = field(default_factory=service.RunFilters)
     offset: int = 0
     errors: list[str] = field(default_factory=list)
+    # A base run picked for comparing (``base=``): kept in the URL, so it survives paging
+    # and filtering; not a filter.
+    compare_base: str | None = None
+
+    @property
+    def values_without_base(self) -> dict[str, str]:
+        return {k: v for k, v in self.values.items() if k != "base"}
 
 
 def _parse_time(raw: str) -> int:
@@ -51,9 +58,16 @@ def parse_filters(params: Mapping[str, str]) -> FilterForm:
         "until",
         "parent",
         "has_parent",
+        "base",
     )
     values = {k: str(params.get(k, "")).strip()[:255] for k in names}
     form = FilterForm(values=values)
+    base = values["base"].lower()
+    if base and _RUN_ID.fullmatch(base):
+        form.compare_base = values["base"] = base
+    elif base:
+        form.errors.append("The base run to compare must be a 32-character run id.")
+        values["base"] = ""
     status = values["status"] or None
     if status and status not in service.STATUSES:
         form.errors.append(f"Unknown status {status!r}.")

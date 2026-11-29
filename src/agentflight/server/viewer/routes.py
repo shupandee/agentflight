@@ -287,6 +287,9 @@ def _diff_error(request: Request, exc: Exception, fragment: bool) -> Response | 
         response = _render(request, template, status_code=429, title="Busy", message=str(exc))
         response.headers["Retry-After"] = str(diffing.RETRY_AFTER_SECONDS)
         return response
+    if isinstance(exc, diffing.DiffFailed):
+        template = "_diff_error.html" if fragment else "diff_error.html"
+        return _render(request, template, status_code=503, title="Diff failed", message=str(exc))
     return None
 
 
@@ -298,6 +301,7 @@ def _diff(request: Request, db: Session, base: str, head: str, payload_diffs: bo
         base,
         head,
         payload_diffs=payload_diffs,
+        runner=request.app.state.diff_runner,
     )
 
 
@@ -324,7 +328,12 @@ def diff_page(
         return _render(request, "diff_form.html", base=base, head=head)
     try:
         result = _diff(request, db, base, head, payload_diffs=False)
-    except (service.DiffRunNotFound, diff.DiffTooLarge, diffing.DiffBusy) as exc:
+    except (
+        service.DiffRunNotFound,
+        diff.DiffTooLarge,
+        diffing.DiffBusy,
+        diffing.DiffFailed,
+    ) as exc:
         response = _diff_error(request, exc, fragment=False)
         assert response is not None
         return response
@@ -339,6 +348,14 @@ def diff_page(
         pairs=pairs,
         show_all=show_all,
         names=_run_names(db, base, head),
+        # shown on their own above: unfinished runs, and the same-run note
+        other_warnings=[
+            w
+            for w in result.warnings
+            if not w.startswith(("base run is still running", "head run is still running"))
+            and not w.startswith(("base run never finished", "head run never finished"))
+            and not w.startswith("base and head are the same run")
+        ],
     )
 
 
@@ -351,26 +368,31 @@ def diff_pair_panel(
     b: str = "",
     h: str = "",
 ) -> Response:
-    """One pair with its values and text diffs (htmx panel on the diff page)."""
+    """One pair with its values and text diffs (htmx panel on the diff page). Loads only
+    the one or two spans named in the link, each checked against its run; no whole-run
+    diff and no diff slot."""
     fragment = bool(request.headers.get("hx-request"))
-    if (not b and not h) or any(x and not service.valid_span_id(x) for x in (b, h)):
-        template = "_not_found.html" if fragment else "not_found.html"
-        return _render(request, template, status_code=404, what="pair")
     try:
-        result = _diff(request, db, base.strip().lower(), head.strip().lower(), True)
-    except (service.DiffRunNotFound, diff.DiffTooLarge, diffing.DiffBusy) as exc:
-        response = _diff_error(request, exc, fragment=fragment)
-        assert response is not None
-        return response
-    pair = next(
-        (p for p in result.pairs if (p.base_span_id or "") == b and (p.head_span_id or "") == h),
-        None,
-    )
-    if pair is None:
+        pair = service.diff_stored_pair(
+            db,
+            base.strip().lower(),
+            head.strip().lower(),
+            b or None,
+            h or None,
+            diffing.options(request.app.state.settings),
+        )
+    except service.DiffRunNotFound as exc:
+        what = "run" if str(exc).endswith("run not found") else "pair"
         template = "_not_found.html" if fragment else "not_found.html"
-        return _render(request, template, status_code=404, what="pair")
+        return _render(request, template, status_code=404, what=what)
     template = "_diff_pair.html" if fragment else "diff_pair.html"
-    return _render(request, template, d=result, pair=pair)
+    return _render(
+        request,
+        template,
+        pair=pair,
+        base_id=base.strip().lower(),
+        head_id=head.strip().lower(),
+    )
 
 
 def install_viewer(app: FastAPI, settings: Settings) -> None:

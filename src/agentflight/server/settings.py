@@ -128,6 +128,9 @@ class Settings:
     max_diff_spans: int = DEFAULT_MAX_DIFF_SPANS
     max_diff_chars: int = DEFAULT_MAX_DIFF_CHARS
     max_concurrent_diffs: int = DEFAULT_MAX_CONCURRENT_DIFFS
+    # Run whole-run diffs in worker processes, off the server's GIL (False: on a server
+    # thread; in-memory SQLite always runs on a thread)
+    diff_processes: bool = True
 
     @property
     def api_keys(self) -> dict[str, frozenset[Permission]]:
@@ -230,4 +233,5 @@ class Settings:
             max_concurrent_diffs=_int(
                 "AGENTFLIGHT_MAX_CONCURRENT_DIFFS", DEFAULT_MAX_CONCURRENT_DIFFS
             ),
+            diff_processes=_bool("AGENTFLIGHT_DIFF_PROCESSES", True),
         )

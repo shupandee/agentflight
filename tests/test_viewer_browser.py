@@ -138,7 +138,7 @@ def test_viewer_in_a_real_browser(server: str, browser: object) -> None:
     page.select_option("select[name=has_errors]", "")
     sync_api.expect(rows).to_have_count(total)
 
-    page.locator("table.runs tbody tr.has-errors a").first.click()
+    page.locator("table.runs tbody tr.has-errors a[href^='/ui/runs/']").first.click()
     page.wait_for_selector("table.events")
     assert page.locator("tr.err").count() >= 1
     page.locator("tr.k-tool.err button.link").first.click()
@@ -414,11 +414,12 @@ def test_run_diff_in_a_real_browser(server: str, browser: object) -> None:
     if shots:
         page.screenshot(path=f"{shots}/diff-fork.png", full_page=True)
 
-    # Pick two runs on the run list and compare them.
+    # Pick a base on the run list, then a head (the base is kept in the URL).
     page.goto(f"{server}/ui")
-    page.check(f"input[name=base][value='{base_id}']")
-    page.check(f"input[name=head][value='{head_id}']")
-    page.click("text=Compare selected runs")
+    page.locator(f"a.pick-base[href='/ui?base={base_id}']").click()
+    page.wait_for_selector("p.compare-bar")
+    assert f"base={base_id}" in page.url
+    page.locator(f"a.pick-head[href*='head={head_id}']").click()
     page.wait_for_selector("table.diff-pairs")
     assert f"base={base_id}" in page.url and f"head={head_id}" in page.url
 

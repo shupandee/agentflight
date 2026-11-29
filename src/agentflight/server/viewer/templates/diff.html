@@ -14,11 +14,17 @@
     <span class="pst pst-{{ s }}">{{ counts[s] | number }} {{ "not comparable" if s == "unknown" else s }}</span>
     {% endfor %}
   </p>
+  {% for side, state in d.unfinished.items() %}
+  <p class="incomplete unfinished" role="alert">{{ side | capitalize }} run {% if state == "running" %}is still running: spans may still arrive, so this compares the run so far.{% else %}never finished (abandoned): this compares what was recorded.{% endif %}</p>
+  {% endfor %}
+  {% if d.pairing == "same_run" %}
+  <p class="note">Base and head are the same run, so every span is the same; values were not compared one by one.</p>
+  {% endif %}
   {% if status == "not_comparable" %}
   <p class="note">Nothing that could be compared differs, but some values couldn't be compared (redacted or truncated on one or both sides), so these runs are not shown as the same.</p>
   {% endif %}
-  {% if d.warnings %}
-  <ul class="note diff-warnings">{% for w in d.warnings %}<li>{{ w }}</li>{% endfor %}</ul>
+  {% if other_warnings %}
+  <ul class="note diff-warnings">{% for w in other_warnings %}<li>{{ w }}</li>{% endfor %}</ul>
   {% endif %}
   {% if d.run or d.info or d.run_changes %}
   <table class="diff-run">
