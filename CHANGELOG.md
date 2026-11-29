@@ -131,6 +131,11 @@ All notable changes to AgentFlight. The HTTP API is versioned by its `/v1` prefi
 
 ### Changed
 
+- **License:** AgentFlight is now licensed under the Apache License, Version 2.0
+  (SPDX `Apache-2.0`) instead of MIT. `LICENSE` holds the full Apache 2.0 text and the
+  package metadata declares `license = "Apache-2.0"`. Releases up to and including 0.3.0
+  were published under MIT.
+
 - **Bundle format (unstable until 0.4.0):** `content_sha256` now leaves out only the three
   named import provenance attributes, not every `agentflight.import.*` key. Bundles
   written before with other `agentflight.import.*` keys hash differently.
