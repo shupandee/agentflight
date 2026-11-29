@@ -15,10 +15,16 @@ from sqlalchemy import Engine
 import agentflight
 from agentflight import cli
 from tests.conftest import TEST_KEY
-from tests.test_diff_server import BASE, HEAD, ingest, make, sid
+from tests.test_diff_server import BASE, HEAD, ingest, make, sid, spans
 from tests.test_redaction import CANARY, POLICY
 
 SAME = "e" * 32
+
+
+@pytest.fixture(autouse=True)
+def no_sleep(monkeypatch: pytest.MonkeyPatch) -> None:
+    """429 retries wait in tests only where a test records the waits."""
+    monkeypatch.setattr(cli, "_sleep", lambda seconds: None)
 
 
 @pytest.fixture
@@ -173,3 +179,128 @@ def test_recording_diff(server: TestClient) -> None:
     assert pair.status == "changed"
     with pytest.raises(agentflight.diff.DiffTooLarge):
         base.diff(head, agentflight.diff.DiffOptions(max_spans=1))
+
+
+# --- review follow-ups ------------------------------------------------------------------
+
+
+def _mock(monkeypatch: pytest.MonkeyPatch, answers: list[httpx.Response]) -> list[str]:
+    """Point the CLI at a fake server answering ``answers`` in order; returns the paths."""
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url.path)
+        return answers.pop(0)
+
+    monkeypatch.setattr(
+        cli,
+        "_client",
+        lambda e, k: httpx.Client(base_url=e, transport=httpx.MockTransport(handler)),
+    )
+    return seen
+
+
+def _doc(status: str) -> dict[str, Any]:
+    return {"base_id": BASE, "head_id": HEAD, "status": status, "counts": {}, "pairs": []}
+
+
+def test_cli_diff_retries_429_honouring_retry_after(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    waits: list[float] = []
+    monkeypatch.setattr(cli, "_sleep", waits.append)
+    busy = {"detail": "2 run diff(s) already in progress"}
+    seen = _mock(
+        monkeypatch,
+        [
+            httpx.Response(429, json=busy, headers={"Retry-After": "1"}),
+            httpx.Response(429, json=busy, headers={"Retry-After": "999"}),
+            httpx.Response(200, json=_doc("different")),
+        ],
+    )
+    code, out, err = run_cli(capsys, BASE, HEAD)
+    assert code == 1 and waits == [1.0, cli.MAX_RETRY_WAIT]
+    assert len(seen) == 3 and err.count("server busy; retrying") == 2
+    # still busy after the retries: an error (2), never "different" (1)
+    waits.clear()
+    _mock(monkeypatch, [httpx.Response(429, json=busy, headers={"Retry-After": "2"})] * 4)
+    code, out, err = run_cli(capsys, "--retries", "3", BASE, HEAD)
+    assert (code, out) == (2, "") and waits == [2.0, 2.0, 2.0]
+    assert "server still busy with other diffs" in err
+    _mock(monkeypatch, [httpx.Response(429, json=busy)])
+    assert run_cli(capsys, "--retries", "0", BASE, HEAD)[0] == 2
+
+
+def test_cli_diff_413_exits_2_and_points_at_the_local_route(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    detail = "head run holds 40,000,000 characters of stored JSON (...)"
+    _mock(monkeypatch, [httpx.Response(413, json={"detail": detail})])
+    code, out, err = run_cli(capsys, BASE, HEAD)
+    assert (code, out) == (2, "")
+    assert detail in err
+    assert f"agentflight diff --local {BASE} {HEAD}" in err
+    assert "agentflight diff base.json head.json" in err
+
+
+def test_cli_diff_unknown_endpoint_404_is_not_run_not_found(
+    server: TestClient, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # What a server without the endpoint answers: FastAPI's 404 for an unmatched path...
+    assert server.get("/v1/no/such/route").json() == {"detail": "Not Found"}
+    # ...while AgentFlight's own 404s name the run.
+    assert server.get(f"/v1/runs/{BASE}/diff/{HEAD}").json() == {"detail": "base run not found"}
+    _mock(monkeypatch, [httpx.Response(404, json={"detail": "Not Found"})])
+    code, _, err = run_cli(capsys, BASE, HEAD)
+    assert code == 2
+    assert "has no route for /v1/runs/" in err and "probably older than this client" in err
+    assert "run not found" not in err
+    _mock(monkeypatch, [httpx.Response(404, json={"detail": "head run not found"})])
+    code, _, err = run_cli(capsys, BASE, HEAD)
+    assert code == 2 and "head run not found" in err and "no route" not in err
+
+
+def test_cli_diff_same_result_via_server_and_saved_files(
+    server: TestClient, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    three_runs(server)
+    redacted, plain = "1" * 32, "2" * 32
+    ingest(server, redacted, [f"key {CANARY}", "x"])
+    ingest(server, plain, ["key PLAIN", "y"])
+    files = {}
+    for run_id in (BASE, HEAD, SAME, redacted, plain):
+        files[run_id] = tmp_path / f"{run_id}.json"
+        agentflight.Recording.from_run(server.get(f"/v1/runs/{run_id}").json()).save(files[run_id])
+    for a, b in ((BASE, HEAD), (HEAD, BASE), (BASE, SAME), (redacted, plain)):
+        for extra in ([], ["--no-payloads"]):
+            via_server = run_cli(capsys, "--json", *extra, a, b)
+            via_files = run_cli(capsys, "--json", *extra, str(files[a]), str(files[b]))
+            via_local = run_cli(capsys, "--json", "--local", *extra, a, b)
+            assert via_server[0] == via_files[0] == via_local[0]
+            assert json.loads(via_server[1]) == json.loads(via_files[1])
+            assert json.loads(via_server[1]) == json.loads(via_local[1])
+
+
+def test_cli_diff_local_flag_uses_library_limits(
+    engine: Engine, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with make(engine, max_diff_chars=100) as c:
+        ingest(c, BASE, ["x" * 500])
+        ingest(c, HEAD, ["y" * 500])
+        monkeypatch.setattr(
+            cli, "_client", lambda e, k: TestClient(c.app, headers={"Authorization": f"Bearer {k}"})
+        )
+        code, _, err = run_cli(capsys, "--api-key", TEST_KEY, BASE, HEAD)
+        assert code == 2 and "HTTP 413" in err and "--local" in err
+        code, out, _ = run_cli(capsys, "--api-key", TEST_KEY, "--local", BASE, HEAD)
+        assert code == 1 and "different" in out
+
+
+def test_cli_diff_reports_unfinished_runs(
+    server: TestClient, capsys: pytest.CaptureFixture[str]
+) -> None:
+    ingest(server, BASE, ["a"])
+    resp = server.post("/v1/spans", json={"spans": spans(HEAD, ["b"], open_run=True)})
+    assert resp.status_code == 202
+    code, out, _ = run_cli(capsys, BASE, HEAD)
+    assert code == 1 and "warning: head run is still running" in out
