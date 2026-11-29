@@ -15,7 +15,8 @@ an importer recomputes it.
 
 ``content_sha256`` is a sha256 over the canonical JSON (sorted keys, no spaces, integral
 floats written as integers) of the run object without ``last_seen_ns``, then of each
-event with any ``agentflight.import.*`` attributes left out, one per line, in
+event with the three import provenance attributes (:data:`HASH_IGNORED_ATTRIBUTES`) left
+out, one per line, in
 ``(start_time_ns, span_id)`` order. It is the same for a run stored in SQLite or Postgres
 (JSONB doesn't keep key order, hence the sorting, and keeps numbers as exact decimals,
 hence the float normalization).
@@ -45,8 +46,16 @@ FORMAT = "agentflight-bundle"
 SCHEMA_VERSION = 1
 MEDIA_TYPE = "application/x-ndjson"
 SUFFIX = ".afb.jsonl"
-IMPORT_PREFIX = "agentflight.import."
-"""Attributes an importer adds (provenance); never part of ``content_sha256``."""
+HASH_IGNORED_ATTRIBUTES = frozenset(
+    {
+        "agentflight.import.bundle_id",
+        "agentflight.import.imported_at_ns",
+        "agentflight.import.original_run_id",
+    }
+)
+"""The provenance attributes an importer writes (``agentflight.attributes.IMPORT_*``);
+never part of ``content_sha256``. Only these exact keys, not the ``agentflight.import.``
+prefix: any other attribute counts."""
 
 HEADER_KEYS = frozenset(
     {
@@ -156,10 +165,10 @@ def _hashed_run(run: Mapping[str, Any]) -> dict[str, Any]:
 
 def _hashed_event(event: Mapping[str, Any]) -> dict[str, Any]:
     attrs = event.get("attributes")
-    if isinstance(attrs, dict) and any(k.startswith(IMPORT_PREFIX) for k in attrs):
+    if isinstance(attrs, dict) and not HASH_IGNORED_ATTRIBUTES.isdisjoint(attrs):
         event = {
             **event,
-            "attributes": {k: v for k, v in attrs.items() if not k.startswith(IMPORT_PREFIX)},
+            "attributes": {k: v for k, v in attrs.items() if k not in HASH_IGNORED_ATTRIBUTES},
         }
     return dict(event)
 

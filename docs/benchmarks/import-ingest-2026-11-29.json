@@ -1,0 +1,63 @@
+{
+  "machine": [
+    "- Machine: Linux 6.12.113+ (x86_64), Intel(R) Xeon(R) Processor, 8 CPUs, 15.6 GiB RAM",
+    "- Python: CPython 3.13.5",
+    "- Packages: agentflight 0.3.0, SQLAlchemy 2.1.9"
+  ],
+  "results": [
+    {
+      "journal_mode": "wal",
+      "spans": 100000,
+      "bundle_bytes": 343386636,
+      "dry_run_ms": 13398.21016499991,
+      "import_alone_ms": 20579.495963998852,
+      "import_under_ingest_ms": 20401.094579998244,
+      "baseline": {
+        "requests": 200,
+        "p50_ms": 6.404186499821662,
+        "p99_ms": 10.931982998954481,
+        "max_ms": 35.182390000045416,
+        "failed": 0,
+        "failed_codes": []
+      },
+      "under_import": {
+        "requests": 1997,
+        "p50_ms": 6.063603999791667,
+        "p99_ms": 22.272299000178464,
+        "max_ms": 5013.1919930008735,
+        "failed": 2,
+        "failed_codes": [
+          0,
+          500
+        ]
+      }
+    },
+    {
+      "journal_mode": "delete",
+      "spans": 100000,
+      "bundle_bytes": 343386636,
+      "dry_run_ms": 13496.883656000136,
+      "import_alone_ms": 20733.410544000435,
+      "import_under_ingest_ms": 21105.283671000507,
+      "baseline": {
+        "requests": 200,
+        "p50_ms": 8.873515000232146,
+        "p99_ms": 11.60688700110768,
+        "max_ms": 28.189344000566052,
+        "failed": 0,
+        "failed_codes": []
+      },
+      "under_import": {
+        "requests": 1648,
+        "p50_ms": 8.480982999572007,
+        "p99_ms": 13.624384000650025,
+        "max_ms": 5014.472515000307,
+        "failed": 2,
+        "failed_codes": [
+          0,
+          500
+        ]
+      }
+    }
+  ]
+}

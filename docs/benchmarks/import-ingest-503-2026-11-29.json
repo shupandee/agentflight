@@ -1,0 +1,35 @@
+{
+  "machine": [
+    "- Machine: Linux 6.12.113+ (x86_64), Intel(R) Xeon(R) Processor, 8 CPUs, 15.6 GiB RAM",
+    "- Python: CPython 3.13.5",
+    "- Packages: agentflight 0.3.0, SQLAlchemy 2.1.9"
+  ],
+  "results": [
+    {
+      "journal_mode": "wal",
+      "spans": 100000,
+      "bundle_bytes": 343386636,
+      "dry_run_ms": 14193.874430000506,
+      "import_alone_ms": 21024.860429999535,
+      "import_under_ingest_ms": 20169.132729999546,
+      "baseline": {
+        "requests": 200,
+        "p50_ms": 5.928448000304343,
+        "p99_ms": 10.30153700048686,
+        "max_ms": 18.86181400004716,
+        "failed": 0,
+        "failed_codes": []
+      },
+      "under_import": {
+        "requests": 2039,
+        "p50_ms": 6.063453998649493,
+        "p99_ms": 12.97030900059326,
+        "max_ms": 5013.611988000775,
+        "failed": 1,
+        "failed_codes": [
+          503
+        ]
+      }
+    }
+  ]
+}

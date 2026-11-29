@@ -1,4 +1,5 @@
-"""``agentflight-server`` command: run the server, migrate, apply retention, export runs."""
+"""``agentflight-server`` command: run the server, migrate, apply retention, export and
+import runs."""
 
 from __future__ import annotations
 
@@ -13,9 +14,9 @@ from typing import IO
 
 from sqlalchemy.orm import Session
 
-from agentflight import bundle
+from agentflight import bundle, redaction
 from agentflight.redaction import PolicyError
-from agentflight.server import export, service
+from agentflight.server import export, importer, service
 from agentflight.server.db import make_engine, session_factory
 from agentflight.server.settings import Settings
 
@@ -55,6 +56,7 @@ def migrate(revision: str = "head", url: str | None = None) -> None:
 
 
 DEFAULT_MAX_RUNS = 1000
+DEFAULT_MAX_IMPORT_BYTES = 4 * 1024 * 1024 * 1024  # CLI import: decompressed bundle bytes
 
 
 class CliError(Exception):
@@ -181,6 +183,76 @@ def export_command(args: argparse.Namespace, settings: Settings) -> int:
     return 0
 
 
+def _outcome_line(outcome: importer.RunOutcome) -> str:
+    moved = (
+        f" -> {outcome.stored_id}"
+        if outcome.stored_id and outcome.stored_id != outcome.run_id
+        else ""
+    )
+    reason = f": {outcome.reason}" if outcome.reason else ""
+    line = f"{outcome.status:<9} {outcome.run_id}{moved} ({outcome.events} events){reason}"
+    if outcome.adjustments:
+        fields = ", ".join(a["field"] for a in outcome.adjustments)
+        line += f" [run line disagreed with its events, recomputed: {fields}]"
+    return line
+
+
+def import_command(args: argparse.Namespace, settings: Settings) -> int:
+    """Exit 0 when every run is in the database (imported, unchanged, remapped,
+    replaced), 1 when some run isn't (conflict, refused, failed, skipped), 2 when the
+    bundle is refused as a whole (nothing written)."""
+    policy = None
+    if settings.redaction_file:
+        try:
+            policy = redaction.Policy.from_file(
+                settings.redaction_file, on_error=settings.redaction_on_error
+            )
+        except (PolicyError, OSError) as exc:
+            raise CliError(f"AGENTFLIGHT_REDACTION_FILE: {exc}") from exc
+    limits = importer.ImportLimits(
+        max_bytes=args.max_bytes,
+        max_line_bytes=settings.max_body_bytes,
+        max_runs=args.max_runs,
+    )
+    engine = make_engine(args.url)
+    source: importer.Source | None = None
+    try:
+        sessions = session_factory(engine)
+        with sessions() as session:
+            check_at_head(session)
+        try:
+            if args.file == "-":
+                source = importer.SpooledSource.copy(sys.stdin.buffer, args.max_bytes)
+            else:
+                if not os.path.isfile(args.file):
+                    raise CliError(f"{args.file}: no such file")
+                source = importer.FileSource(args.file)
+            report = importer.import_bundle(
+                sessions,
+                source,
+                settings=settings,
+                limits=limits,
+                policy=policy,
+                on_conflict=args.on_conflict,
+                dry_run=args.dry_run,
+                atomic=args.atomic,
+            )
+        except importer.ImportRefused as exc:
+            raise CliError(f"import refused, nothing written: {exc}") from exc
+    finally:
+        if source is not None:
+            source.close()
+        engine.dispose()
+    for outcome in report.runs:
+        print(_outcome_line(outcome))
+    counts = ", ".join(f"{n} {status}" for status, n in sorted(report.counts().items()))
+    verb = "dry run of bundle" if args.dry_run else "bundle"
+    print(f"{verb} {report.bundle_id}: {counts or 'no runs'}", file=sys.stderr)
+    if report.error:
+        print(f"agentflight-server: {report.error}", file=sys.stderr)
+    return 0 if report.ok else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="agentflight-server")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -252,6 +324,42 @@ def main(argv: list[str] | None = None) -> int:
         "(default AGENTFLIGHT_MAX_EXPORT_SPOOL_BYTES, 1 GiB)",
     )
 
+    imp = sub.add_parser(
+        "import",
+        help="read runs from an AgentFlight bundle into the database (AGENTFLIGHT_DATABASE_URL)",
+        description="Read a bundle written by `agentflight-server export` into the database. "
+        "The whole bundle is checked first (format, checksums, caps); a bundle that fails is "
+        "refused with nothing written. Then each run is imported in its own transaction, "
+        "with this server's redaction policy (AGENTFLIGHT_REDACTION_FILE) applied. Exit 0 "
+        "when every run is stored, 1 when some isn't, 2 when the bundle is refused.",
+    )
+    imp.add_argument("file", metavar="FILE", help="bundle file, plain or gzipped (- for stdin)")
+    imp.add_argument("--url", help="database URL (default AGENTFLIGHT_DATABASE_URL)")
+    imp.add_argument(
+        "--on-conflict",
+        choices=importer.ON_CONFLICT,
+        default=importer.DEFAULT_ON_CONFLICT,
+        help="a run id that is already stored: skip-identical (default: identical is "
+        "unchanged, different is a conflict, not written), remap (import every run of the "
+        "bundle under an id derived from its id and content hash), replace (delete the "
+        "stored run, store the bundle's), "
+        "fail (stop at the first stored id)",
+    )
+    imp.add_argument("--dry-run", action="store_true", help="check and report, write nothing")
+    imp.add_argument("--atomic", action="store_true", help="all runs or none (one transaction)")
+    imp.add_argument(
+        "--max-bytes",
+        type=int,
+        default=DEFAULT_MAX_IMPORT_BYTES,
+        help=f"refuse a bundle larger than this, decompressed (default {DEFAULT_MAX_IMPORT_BYTES})",
+    )
+    imp.add_argument(
+        "--max-runs",
+        type=int,
+        default=DEFAULT_MAX_RUNS,
+        help=f"refuse a bundle with more runs than this (default {DEFAULT_MAX_RUNS})",
+    )
+
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO)
 
@@ -263,6 +371,16 @@ def main(argv: list[str] | None = None) -> int:
             parser.error("--max-spool-bytes must be positive")
         try:
             return export_command(args, Settings.from_env())
+        except CliError as exc:
+            print(f"agentflight-server: {exc}", file=sys.stderr)
+            return 2
+
+    if args.command == "import":
+        logging.getLogger("alembic").setLevel(logging.WARNING)
+        if args.max_bytes < 1 or args.max_runs < 1:
+            parser.error("--max-bytes and --max-runs must be positive")
+        try:
+            return import_command(args, Settings.from_env())
         except CliError as exc:
             print(f"agentflight-server: {exc}", file=sys.stderr)
             return 2

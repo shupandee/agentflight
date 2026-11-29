@@ -72,10 +72,15 @@ PROTECTED = frozenset(
         A.FAILURE_ID,
         A.TRUNCATED,
         REDACTED,
+        # import provenance, written by the server (exact keys, not the prefix)
+        A.IMPORT_BUNDLE_ID,
+        A.IMPORT_IMPORTED_AT,
+        A.IMPORT_ORIGINAL_RUN_ID,
     }
 )
 """Attributes no rule touches: ids, kinds, names (replay matches steps by them), counts,
-cost, truncation and redaction info. Replay attributes (``agentflight.replay.*``) too."""
+cost, truncation and redaction info, import provenance. Replay attributes
+(``agentflight.replay.*``) too."""
 
 PRESETS: dict[str, tuple[str, ...]] = {
     # "Authorization: Bearer <token>" and bare "Bearer <token>"
