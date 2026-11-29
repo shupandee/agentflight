@@ -92,6 +92,25 @@ curl -H "Authorization: Bearer $AGENTFLIGHT_API_KEY" localhost:8000/v1/runs
 curl -H "Authorization: Bearer $AGENTFLIGHT_API_KEY" localhost:8000/v1/runs/<run_id>
 ```
 
+**SQLite files use WAL mode** (`AGENTFLIGHT_SQLITE_JOURNAL_MODE`, default `wal`), so the
+server keeps recording while a large run is read (an export, a big run page).
+
+- **Existing databases are converted on first start:** the mode is set on every
+  connection, so the first server (or `agentflight-server` command) that opens an
+  existing file switches it to WAL, and the file stays in WAL mode.
+- **Backups:** WAL adds `-wal` and `-shm` files next to the database, and recent writes
+  may be only in the `-wal` file. A file-copy backup must include the `-wal` file (copy
+  all three, with the server stopped), or checkpoint first (`sqlite3 agentflight.db
+  "PRAGMA wal_checkpoint(TRUNCATE);"` with the server stopped, then copy the database
+  file). `sqlite3 agentflight.db ".backup copy.db"` is safe while it runs.
+- **Network filesystems are unsupported in WAL mode** (NFS, SMB/CIFS shares and the
+  like): WAL needs shared memory between processes on one host. Keep the file on a local
+  disk, or use Postgres.
+
+`delete`, `truncate` or `persist` select a rollback journal
+instead, where every write waits for readers, up to SQLite's 5 s busy timeout, then fails
+(measured: [docs/benchmarks/export-ingest-2026-11-29.md](docs/benchmarks/export-ingest-2026-11-29.md)).
+
 ## Viewer
 
 The server includes a read-only viewer at `/ui`:
@@ -1098,7 +1117,9 @@ error.
   turns up: a replay's source brings its sub-agent runs, and a sub-agent run that is a
   replay brings its source. Cycles are safe. A linked run that isn't stored is skipped,
   and the link stays a dangling id; a bundle with such a link is valid.
-- **Cap:** if the filters match more than `--max-runs` (default 1,000) runs, the export is
+- **Caps:** the CLI exports at most **1,000** runs by default (`--max-runs`); the HTTP API
+  at most **500** (`AGENTFLIGHT_MAX_EXPORT_RUNS`, below), since a large export over HTTP
+  ties up a server worker. If the filters match more than `--max-runs` runs, the export is
   refused with the number that matched and the flag to raise. Runs added by
   `--with-children`/`--with-replay-source` count toward the cap; run ids given
   explicitly don't, but the linked runs they bring in do.
@@ -1131,10 +1152,20 @@ error.
   per run** (`REPEATABLE READ` on Postgres, `BEGIN` on SQLite), so the count and hashes
   always match the events written, and a run still being recorded is exported as it was
   when its read began. There is no transaction across the whole export. The run's lines
-  are spooled (in memory up to 8 MiB, then a temporary file) and sent after its
-  transaction ends, so a slow client or disk never holds one open. On SQLite (default
-  journal mode) writers wait while a run is read: on one machine, reading a 10,000-span,
-  32 Mi-character run took about 0.7 s, inside SQLite's 5 s busy timeout.
+  are spooled and sent after its transaction ends, so a slow client or disk never holds
+  one open. On SQLite in WAL mode (the default) recording goes on while a run is read; on
+  one machine, ingest kept working (max 80 ms per batch) during the 7.8 s read of a
+  100,000-span, 327 MiB run. With a rollback journal (`AGENTFLIGHT_SQLITE_JOURNAL_MODE=delete`)
+  every write waits for that read, and writes failed after SQLite's 5 s busy timeout
+  ([benchmark](docs/benchmarks/export-ingest-2026-11-29.md)).
+- **The spool** holds a run's event lines as stored, so possibly unredacted: in memory up
+  to 8 MiB, then in a temporary file in `TMPDIR`, created owner-only (`0600`) and, on
+  Linux and macOS, without a name (unlinked as it is created), so no other process can
+  open it, and it is gone when the run has been sent, when the export stops or the client
+  disconnects, and when the process dies, crash included; nothing is left to clean up at
+  startup. (On Windows it is a named file deleted when closed.) A run whose lines exceed
+  `AGENTFLIGHT_MAX_EXPORT_SPOOL_BYTES` (default 1 GiB; CLI `--max-spool-bytes`) stops the
+  export with an error naming the cap.
 - **Streaming:** events are read in chunks of 500 (a server-side cursor on Postgres), so
   memory doesn't grow with a run or the bundle beyond the spool.
 
@@ -1151,7 +1182,8 @@ sees an incomplete transfer (and the bundle has no end record), never a clean en
 
 | Setting | Default | Limit |
 | --- | --- | --- |
-| `AGENTFLIGHT_MAX_EXPORT_RUNS` | `500` | Runs one export over HTTP may write, linked runs included |
+| `AGENTFLIGHT_MAX_EXPORT_RUNS` | `500` | Runs one export over HTTP may write, linked runs included (the CLI's `--max-runs` defaults to `1000`) |
+| `AGENTFLIGHT_MAX_EXPORT_SPOOL_BYTES` | `1073741824` (1 GiB) | Largest run (bytes of event lines) an export spools to a temporary file, HTTP and CLI (`--max-spool-bytes`) |
 
 ## HTTP API
 

@@ -6,7 +6,10 @@ import base64
 import re
 from pathlib import Path
 
+import httpx
 import pytest
+from fastapi import HTTPException
+from fastapi.responses import StreamingResponse
 from fastapi.testclient import TestClient
 from sqlalchemy import Engine
 
@@ -240,6 +243,71 @@ def test_security_headers_on_viewer_responses(ui: TestClient) -> None:
     assert "unsafe-inline" not in CONTENT_SECURITY_POLICY
     assert "unsafe-eval" not in CONTENT_SECURITY_POLICY
     assert "content-security-policy" not in ui.get("/health").headers
+
+
+def _assert_security_headers(resp: httpx.Response, *, page: bool = True) -> None:
+    assert resp.headers["content-security-policy"] == CONTENT_SECURITY_POLICY, resp.url
+    assert resp.headers["x-content-type-options"] == "nosniff"
+    assert resp.headers["x-frame-options"] == "DENY"
+    assert resp.headers["referrer-policy"] == "same-origin"
+    if page:
+        assert resp.headers["cache-control"] == "no-store"
+
+
+def test_security_headers_on_every_kind_of_viewer_response(engine: Engine) -> None:
+    """The ASGI header middleware covers pages, 4xx and 5xx (unhandled errors included),
+    redirects, and streamed bodies."""
+    app = create_app(engine, settings())
+
+    def streamed() -> StreamingResponse:
+        return StreamingResponse(iter([b"one ", b"two ", b"three"]), media_type="text/plain")
+
+    def http_500() -> None:
+        raise HTTPException(status_code=500, detail="handled")
+
+    def unhandled() -> None:
+        raise RuntimeError("boom (unhandled)")
+
+    app.add_api_route("/ui/test-stream", streamed)
+    app.add_api_route("/ui/test-500", http_500)
+    app.add_api_route("/ui/test-crash", unhandled)
+    c = TestClient(app, follow_redirects=False, raise_server_exceptions=False)
+    cases: list[tuple[str, int]] = [
+        ("/ui/login", 200),  # a page, signed out
+        ("/ui", 303),  # redirect to sign in
+    ]
+    for path, status in cases:
+        resp = c.get(path)
+        assert resp.status_code == status, path
+        _assert_security_headers(resp)
+    login = c.post("/ui/login", data={"key": READ_KEY}, headers=SAME_ORIGIN)  # redirect
+    assert login.status_code == 303
+    _assert_security_headers(login)
+    bad = c.post("/ui/login", data={"key": "wrong"}, headers=SAME_ORIGIN)  # 4xx page
+    assert 400 <= bad.status_code < 500
+    _assert_security_headers(bad)
+    c.cookies.set(COOKIE_NAME, login.cookies[COOKIE_NAME])
+    signed_in = [
+        ("/ui", 200),
+        ("/ui/runs/" + "f" * 32, 404),
+        ("/ui/runs/not-a-run", 404),
+        ("/ui/nowhere", 404),
+        ("/ui/test-500", 500),
+        ("/ui/test-crash", 500),
+    ]
+    for path, status in signed_in:
+        resp = c.get(path)
+        assert resp.status_code == status, path
+        _assert_security_headers(resp)
+    assert c.get("/ui/test-crash").text == "Internal Server Error"  # no traceback
+    with c.stream("GET", "/ui/test-stream") as resp:
+        _assert_security_headers(resp)
+        assert b"".join(resp.iter_raw()) == b"one two three"
+    static = c.get("/ui/static/viewer.css")  # a file response: headers, but cacheable
+    _assert_security_headers(static, page=False)
+    assert static.headers.get("cache-control") != "no-store"
+    plain = c.get(f"/v1/runs/{'f' * 32}", headers={"Authorization": f"Bearer {TEST_KEY}"})
+    assert plain.status_code == 404 and "content-security-policy" not in plain.headers
 
 
 def test_session_secret_validation() -> None:

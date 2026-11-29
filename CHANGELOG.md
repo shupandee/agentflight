@@ -74,7 +74,9 @@ All notable changes to AgentFlight. The HTTP API is versioned by its `/v1` prefi
   has a `content_sha256` over canonical JSON with integral floats written as integers, so
   it is the same on SQLite and Postgres. Each run is read in its own read transaction
   (REPEATABLE READ on Postgres, BEGIN on SQLite), so a run still being recorded exports
-  consistently; events are streamed in chunks and spooled per run. Linked runs only with
+  consistently; events are streamed in chunks and spooled per run (in memory up to 8 MiB,
+  then an unnamed owner-only temporary file that disappears on close or crash, at most
+  `AGENTFLIGHT_MAX_EXPORT_SPOOL_BYTES`, 1 GiB, or `--max-spool-bytes`). Linked runs only with
   `--with-children`/`--with-replay-source`, and they count toward the cap: the CLI refuses
   more than `--max-runs` (1,000) runs and says how many matched; the API refuses more
   than `AGENTFLIGHT_MAX_EXPORT_RUNS` (500) with `413` before streaming. Nothing is
@@ -88,7 +90,22 @@ All notable changes to AgentFlight. The HTTP API is versioned by its `/v1` prefi
 
 - The viewer's security headers are added by a plain ASGI middleware instead of
   `@app.middleware("http")`, which ended a failed streamed response cleanly; an aborted
-  export now reaches the client as an incomplete transfer.
+  export now reaches the client as an incomplete transfer. An unhandled error under `/ui`
+  now also gets them: the middleware sends the `500` itself (Starlette's outermost error
+  handler, which sent it before, runs outside the middleware).
+
+- **Behaviour change: SQLite database files use WAL mode** (`PRAGMA journal_mode=WAL`, set
+  on every connection; `AGENTFLIGHT_SQLITE_JOURNAL_MODE`, default `wal`, or `delete`,
+  `truncate`, `persist`). With the rollback journal, a long read (an export's per-run read
+  transaction) made every write wait, and writes failed after the 5 s busy timeout: on
+  one machine, exporting a 100,000-span run read for 7.4 s and two ingest requests failed;
+  in WAL mode none did (`docs/benchmarks/export-ingest-2026-11-29.md`,
+  `scripts/bench_export_ingest.py`). The mode is stored in the file and adds `-wal` and
+  `-shm` files beside it. Existing databases are converted on first start (the first
+  connection switches the file to WAL, and it stays so). File-copy backups must include
+  the `-wal` file, or checkpoint first (`PRAGMA wal_checkpoint(TRUNCATE)`); `sqlite3
+  ... ".backup"` is safe while running. Network filesystems (NFS, SMB) are unsupported
+  in WAL mode; use a local disk or Postgres. In-memory databases are unchanged.
 
 - SQLite now stores JSON columns with non-ASCII characters as they are (not `\uXXXX`
   escapes), so the diff size count is the same on SQLite and Postgres. Existing rows are
