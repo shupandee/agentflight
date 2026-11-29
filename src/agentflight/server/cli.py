@@ -1,12 +1,21 @@
-"""``agentflight-server`` command: run the server or apply retention."""
+"""``agentflight-server`` command: run the server, migrate, apply retention, export runs."""
 
 from __future__ import annotations
 
 import argparse
 import logging
+import os
+import sys
 import time
+from collections.abc import Iterator
+from datetime import UTC, datetime
+from typing import IO
 
-from agentflight.server import service
+from sqlalchemy.orm import Session
+
+from agentflight import bundle
+from agentflight.redaction import PolicyError
+from agentflight.server import export, service
 from agentflight.server.db import make_engine, session_factory
 from agentflight.server.settings import Settings
 
@@ -45,6 +54,122 @@ def migrate(revision: str = "head", url: str | None = None) -> None:
     command.upgrade(cfg, revision)
 
 
+DEFAULT_MAX_RUNS = 1000
+
+
+class CliError(Exception):
+    """A user-facing error: printed as ``agentflight-server: <message>``, exit 2."""
+
+
+def _time_ns(value: str) -> int:
+    """Unix nanoseconds, or an ISO 8601 date/time (UTC unless it has an offset)."""
+    if value.isdigit():
+        return int(value)
+    try:
+        moment = datetime.fromisoformat(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"{value!r} is neither Unix nanoseconds nor an ISO 8601 date/time"
+        ) from None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=UTC)
+    return int(moment.timestamp()) * 1_000_000_000 + moment.microsecond * 1_000
+
+
+def _meta(value: str) -> tuple[str, str]:
+    key, sep, val = value.partition(":")
+    if not sep or not key:
+        raise argparse.ArgumentTypeError("--meta must be key:value")
+    return key, val
+
+
+def check_at_head(session: Session) -> None:
+    current, head = export.db_revision(session), export.head_revision()
+    if current != head:
+        where = f"at revision {current}" if current else "not migrated (no alembic revision)"
+        raise CliError(
+            f"the database is {where}, not {head}; run `agentflight-server migrate` first"
+        )
+
+
+def _write(chunks: Iterator[bytes], out: IO[bytes]) -> None:
+    for chunk in chunks:
+        out.write(chunk)
+
+
+def export_command(args: argparse.Namespace, settings: Settings) -> int:
+    policy = None
+    if args.redaction_file:
+        try:
+            policy = export.ExportPolicy.from_file(
+                args.redaction_file, on_error=settings.redaction_on_error
+            )
+        except (PolicyError, OSError) as exc:
+            raise CliError(f"--redaction-file: {exc}") from exc
+    filters = service.RunFilters(
+        status=args.status,
+        name=args.name,
+        since_ns=args.since,
+        until_ns=args.until,
+        model=args.model,
+        tool=args.tool,
+        metadata=tuple(args.meta or ()),
+        has_parent=args.has_parent,
+    )
+    engine = make_engine(args.url)
+    try:
+        sessions = session_factory(engine)
+        with sessions() as session:
+            check_at_head(session)
+            try:
+                ids = export.select_runs(
+                    session,
+                    args.run_ids,
+                    filters=filters,
+                    limit=None if args.run_ids else args.max_runs + 1,
+                    abandoned_before_ns=settings.abandoned_before_ns(time.time_ns()),
+                )
+            except export.RunNotFound as exc:
+                raise CliError(str(exc)) from exc
+            if not args.run_ids and len(ids) > args.max_runs:
+                raise CliError(
+                    f"more than {args.max_runs:,} runs match; narrow the filters or raise "
+                    "--max-runs"
+                )
+            if args.with_children or args.with_replay_source:
+                ids = export.with_linked(
+                    session, ids, children=args.with_children, sources=args.with_replay_source
+                )
+        compress = args.gzip or (args.output != "-" and args.output.endswith(".gz"))
+        with sessions() as session:
+            job = export.Export(session, ids, policy=policy, max_chars=settings.max_attribute_chars)
+            chunks: Iterator[bytes] = bundle.gzipped(iter(job)) if compress else iter(job)
+            try:
+                if args.output == "-":
+                    _write(chunks, sys.stdout.buffer)
+                    sys.stdout.buffer.flush()
+                else:
+                    partial = args.output + ".partial"
+                    try:
+                        with open(partial, "wb") as fh:
+                            _write(chunks, fh)
+                        os.replace(partial, args.output)
+                    finally:
+                        if os.path.exists(partial):
+                            os.remove(partial)
+            except (export.ExportError, bundle.BundleError) as exc:
+                raise CliError(f"export failed: {exc}") from exc
+    finally:
+        engine.dispose()
+    where = "stdout" if args.output == "-" else args.output
+    print(
+        f"exported {job.encoder.runs} runs, {job.encoder.events} events to {where} "
+        f"(bundle sha256 {job.sha256})",
+        file=sys.stderr,
+    )
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="agentflight-server")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -65,8 +190,61 @@ def main(argv: list[str] | None = None) -> int:
         help="repeat every AGENTFLIGHT_CLEANUP_INTERVAL_HOURS instead of running once",
     )
 
+    exp = sub.add_parser(
+        "export",
+        help="write runs to an AgentFlight bundle (AGENTFLIGHT_DATABASE_URL)",
+        description="Write stored runs, as stored, to a versioned JSONL bundle. Give run ids, "
+        "or filters to pick runs (newest first). Linked runs are added only with "
+        "--with-children/--with-replay-source. Nothing is re-redacted unless "
+        "--redaction-file is given (applied to the file only, never the database).",
+    )
+    exp.add_argument("run_ids", nargs="*", metavar="RUN_ID", help="runs to export")
+    exp.add_argument("-o", "--output", default="-", help="file to write (default - for stdout)")
+    exp.add_argument("--gzip", action="store_true", help="gzip (also when -o ends in .gz)")
+    exp.add_argument("--url", help="database URL (default AGENTFLIGHT_DATABASE_URL)")
+    exp.add_argument(
+        "--status", choices=("running", "ok", "error", "unknown", "abandoned"), default=None
+    )
+    exp.add_argument("--name", help="case-insensitive substring of the run name")
+    exp.add_argument("--since", type=_time_ns, help="started at or after (Unix ns or ISO 8601)")
+    exp.add_argument("--until", type=_time_ns, help="started before (Unix ns or ISO 8601)")
+    exp.add_argument("--model", help="some LLM call used this model")
+    exp.add_argument("--tool", help="some tool call had this name")
+    exp.add_argument("--meta", type=_meta, action="append", help="metadata key:value (repeat)")
+    parent = exp.add_mutually_exclusive_group()
+    parent.add_argument("--has-parent", dest="has_parent", action="store_true", default=None)
+    parent.add_argument("--no-parent", dest="has_parent", action="store_false")
+    exp.add_argument(
+        "--with-children", action="store_true", help="add sub-agent runs (parent_run_id, down)"
+    )
+    exp.add_argument(
+        "--with-replay-source",
+        action="store_true",
+        help="add the run each replay or fork came from",
+    )
+    exp.add_argument(
+        "--redaction-file",
+        help="apply this redaction policy to the exported copy (recorded in the header)",
+    )
+    exp.add_argument(
+        "--max-runs",
+        type=int,
+        default=DEFAULT_MAX_RUNS,
+        help=f"refuse if filters match more runs than this (default {DEFAULT_MAX_RUNS})",
+    )
+
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO)
+
+    if args.command == "export":
+        logging.getLogger("alembic").setLevel(logging.WARNING)  # reading the head revision
+        if args.max_runs < 1:
+            parser.error("--max-runs must be positive")
+        try:
+            return export_command(args, Settings.from_env())
+        except CliError as exc:
+            print(f"agentflight-server: {exc}", file=sys.stderr)
+            return 2
 
     if args.command == "serve":
         import uvicorn
