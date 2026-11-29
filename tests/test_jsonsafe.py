@@ -35,7 +35,7 @@ def test_text_depth(text: str, depth: int) -> None:
 
 
 def test_text_depth_matches_the_parsed_value() -> None:
-    for depth in (1, 2, 50, 100, 101, 500):
+    for depth in (1, 2, 50, 100, 101, 300):  # json.dumps recurses per level
         value = nested(depth, leaf="[{x}]")
         text = json.dumps(value)
         assert jsonsafe.text_depth(text) == depth
@@ -44,7 +44,7 @@ def test_text_depth_matches_the_parsed_value() -> None:
 
 def test_loads_refuses_too_deep_text_before_parsing() -> None:
     assert jsonsafe.loads(json.dumps(nested(100))) == nested(100)
-    for text in (json.dumps(nested(101)), "[" * 200_000, json.dumps(nested(1_500))):
+    for text in (json.dumps(nested(101)), "[" * 200_000, "[" * 1_500 + "1" + "]" * 1_500):
         with pytest.raises(jsonsafe.TooDeep, match="the limit is 100") as info:
             jsonsafe.loads(text)
         assert isinstance(info.value, ValueError)  # handled like invalid JSON
