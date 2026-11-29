@@ -186,6 +186,12 @@ either server.
 - The replay step definition moved to `agentflight.steps`. `agentflight.replayer.Step`
   and `STEP_KINDS` still import from the old place.
 - `agentflight.redaction.merge_reports()` merges two `agentflight.redacted` maps.
+- **Release workflow:** before anything is uploaded, `scripts/smoke_release.py` checks the
+  built sdist and wheel (`twine check --strict`, the Apache-2.0 `LICENSE` and
+  `License-Expression` in both) and runs an end-to-end test of the wheel in a fresh venv
+  (ingest, diff, export, import, viewer headers). The upload job publishes those exact
+  files (sha256 checked) and waits for a required reviewer on the `pypi` environment. The
+  same script runs against a PyPI install with `--pypi VERSION`.
 
 ### Fixed
 
