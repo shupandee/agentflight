@@ -101,8 +101,11 @@ All notable changes to AgentFlight. The HTTP API is versioned by its `/v1` prefi
   one machine, exporting a 100,000-span run read for 7.4 s and two ingest requests failed;
   in WAL mode none did (`docs/benchmarks/export-ingest-2026-11-29.md`,
   `scripts/bench_export_ingest.py`). The mode is stored in the file and adds `-wal` and
-  `-shm` files beside it; WAL needs a local disk (not a network share). In-memory
-  databases are unchanged.
+  `-shm` files beside it. Existing databases are converted on first start (the first
+  connection switches the file to WAL, and it stays so). File-copy backups must include
+  the `-wal` file, or checkpoint first (`PRAGMA wal_checkpoint(TRUNCATE)`); `sqlite3
+  ... ".backup"` is safe while running. Network filesystems (NFS, SMB) are unsupported
+  in WAL mode; use a local disk or Postgres. In-memory databases are unchanged.
 
 - SQLite now stores JSON columns with non-ASCII characters as they are (not `\uXXXX`
   escapes), so the diff size count is the same on SQLite and Postgres. Existing rows are

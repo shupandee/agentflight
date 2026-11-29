@@ -93,10 +93,21 @@ curl -H "Authorization: Bearer $AGENTFLIGHT_API_KEY" localhost:8000/v1/runs/<run
 ```
 
 **SQLite files use WAL mode** (`AGENTFLIGHT_SQLITE_JOURNAL_MODE`, default `wal`), so the
-server keeps recording while a large run is read (an export, a big run page). WAL adds
-`-wal` and `-shm` files next to the database: copy all three when backing up a stopped
-server (or use `sqlite3 agentflight.db ".backup copy.db"`), and keep the file on a local
-disk, not a network share. `delete`, `truncate` or `persist` select a rollback journal
+server keeps recording while a large run is read (an export, a big run page).
+
+- **Existing databases are converted on first start:** the mode is set on every
+  connection, so the first server (or `agentflight-server` command) that opens an
+  existing file switches it to WAL, and the file stays in WAL mode.
+- **Backups:** WAL adds `-wal` and `-shm` files next to the database, and recent writes
+  may be only in the `-wal` file. A file-copy backup must include the `-wal` file (copy
+  all three, with the server stopped), or checkpoint first (`sqlite3 agentflight.db
+  "PRAGMA wal_checkpoint(TRUNCATE);"` with the server stopped, then copy the database
+  file). `sqlite3 agentflight.db ".backup copy.db"` is safe while it runs.
+- **Network filesystems are unsupported in WAL mode** (NFS, SMB/CIFS shares and the
+  like): WAL needs shared memory between processes on one host. Keep the file on a local
+  disk, or use Postgres.
+
+`delete`, `truncate` or `persist` select a rollback journal
 instead, where every write waits for readers, up to SQLite's 5 s busy timeout, then fails
 (measured: [docs/benchmarks/export-ingest-2026-11-29.md](docs/benchmarks/export-ingest-2026-11-29.md)).
 

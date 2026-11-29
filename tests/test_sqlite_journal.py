@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -37,6 +38,25 @@ def test_sqlite_files_default_to_wal(tmp_path: Path, monkeypatch: pytest.MonkeyP
         make_engine(f"sqlite:///{tmp_path / 'a.db'}")
     memory = make_engine("sqlite://")  # in-memory databases are left alone (and no error)
     assert _mode(memory) == "memory"
+
+
+def test_an_existing_database_is_converted_on_first_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "old.db"
+    with sqlite3.connect(path) as old:  # a database from before WAL was the default
+        old.execute("PRAGMA journal_mode=DELETE")
+        old.execute("CREATE TABLE t (x INTEGER)")
+        old.execute("INSERT INTO t VALUES (1)")
+    old.close()
+    monkeypatch.delenv("AGENTFLIGHT_SQLITE_JOURNAL_MODE", raising=False)
+    engine = make_engine(f"sqlite:///{path}")
+    assert _mode(engine) == "wal"
+    engine.dispose()
+    with sqlite3.connect(path) as again:  # stored in the file: stays WAL, data intact
+        assert again.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+        assert again.execute("SELECT x FROM t").fetchall() == [(1,)]
+    again.close()
 
 
 @pytest.mark.parametrize("mode", ["wal", "delete"])
