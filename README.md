@@ -970,7 +970,7 @@ The server **requires an API key by default** and refuses to start without one.
 | Setting | Meaning |
 | --- | --- |
 | `AGENTFLIGHT_API_KEY` | A key with every permission. Clients send `Authorization: Bearer <key>` (or `X-AgentFlight-Key`). |
-| `AGENTFLIGHT_API_KEYS` | Scoped keys: comma-separated `<key>:<permission>[+<permission>...]`, e.g. `k1:ingest,k2:read,k3:read+delete`. |
+| `AGENTFLIGHT_API_KEYS` | Scoped keys: comma-separated `<key>:<permission>[+<permission>...]`, e.g. `k1:ingest,k2:read,k3:read+delete`. Permissions: `ingest`, `read`, `delete`, `import`. |
 | `AGENTFLIGHT_AUTH_DISABLED=true` | Explicit opt-out for local development only. A warning is logged at startup. |
 
 The server starts if at least one of `AGENTFLIGHT_API_KEY` and `AGENTFLIGHT_API_KEYS` is
@@ -984,7 +984,8 @@ history, and give people and dashboards a `read` key.
   need one now).
 - Keys are compared in constant time (`hmac.compare_digest`). Wrong or missing keys get
   `401`, and the response never echoes the key.
-- Endpoints require an `ingest`, `read` or `delete` permission. A valid key without the
+- Endpoints require an `ingest`, `read`, `delete` or `import` permission (`import` only
+  for `POST /v1/import`; existing keys don't get it unless listed). A valid key without the
   needed permission gets `403`. A malformed `AGENTFLIGHT_API_KEYS` (unknown permission,
   duplicate key) stops the server at startup, and the error never includes the key.
 - `Authorization` and `X-AgentFlight-Key` are never logged. `redact_headers()` is the
@@ -1086,8 +1087,8 @@ payloads stored on them.
 ## Export
 
 `agentflight-server export` writes stored runs to a bundle: a versioned JSONL file
-(`*.afb.jsonl`, or gzipped `*.afb.jsonl.gz`), one JSON object per line. Import (moving
-runs to another server, including SQLite to Postgres) comes in the next release.
+(`*.afb.jsonl`, or gzipped `*.afb.jsonl.gz`), one JSON object per line.
+[Import](#import) reads it into another server, including SQLite to Postgres and back.
 
 > **The bundle format is unstable until 0.4.0.** `schema_version` 1 may still change
 > before that release; don't keep bundles you will need to import with 0.4.0.
@@ -1185,6 +1186,89 @@ sees an incomplete transfer (and the bundle has no end record), never a clean en
 | `AGENTFLIGHT_MAX_EXPORT_RUNS` | `500` | Runs one export over HTTP may write, linked runs included (the CLI's `--max-runs` defaults to `1000`) |
 | `AGENTFLIGHT_MAX_EXPORT_SPOOL_BYTES` | `1073741824` (1 GiB) | Largest run (bytes of event lines) an export spools to a temporary file, HTTP and CLI (`--max-spool-bytes`) |
 
+## Import
+
+`agentflight-server import` reads a bundle into the database, and `POST /v1/import` does
+the same over HTTP for smaller bundles:
+
+```bash
+agentflight-server import runs.afb.jsonl.gz                     # into AGENTFLIGHT_DATABASE_URL
+agentflight-server import runs.afb.jsonl --url postgresql+psycopg://...   # SQLite -> Postgres
+agentflight-server import runs.afb.jsonl --dry-run              # report only, write nothing
+cat runs.afb.jsonl | agentflight-server import -                 # stdin
+curl -H "Authorization: Bearer $KEY" --data-binary @runs.afb.jsonl.gz \
+  "http://localhost:8000/v1/import?dry_run=true"
+```
+
+Like `export`, the CLI works directly on the database and refuses one that isn't migrated
+to the current revision. It prints one line per run (`status run_id [-> stored id] (N
+events): reason`) and a summary on stderr. Exit **0** when every run is stored (imported,
+unchanged, remapped or replaced), **1** when some run isn't (a conflict, a refused or
+failed run), **2** when the bundle is refused and nothing was written. Over HTTP the same
+report comes back as JSON: `200` when every run is stored, `409` when some run isn't,
+`400`/`413` when the bundle is refused.
+
+- **Permission:** `POST /v1/import` needs the **`import`** permission. `ingest` isn't
+  enough (an import keeps the bundle's redaction map and run fields, which ingest never
+  trusts), so a leaked recorder key can't import. `on_conflict=replace` needs `delete`
+  too (`403` without it). The all-permission `AGENTFLIGHT_API_KEY` has both.
+- **Checked whole, then written run by run.** The bundle is read once, writing nothing:
+  the caps, the format, an unknown (newer) `schema_version`, every run's
+  `content_sha256` and the file's `sha256`, and every event against the server's
+  [ingest limits](#ingest-limits). A truncated, corrupt, too large or newer bundle is
+  refused and **nothing is written**. Then it is read again and each run is written in
+  **its own transaction**, committed only after the stored copy has been read back and
+  its hash matches. `--atomic` (`atomic=true`) puts the whole bundle in one transaction
+  instead: all runs or none (for small bundles).
+- **Nothing derived is trusted.** Event columns (model, tokens, cost, ...) and run totals
+  are recomputed from the events, as ingest does. The run's name, status, root span,
+  end time, metadata and parent run are derived from its events too, and a run line that
+  doesn't match its events refuses the run ("the run line's status doesn't match its
+  events"). `last_seen_ns` is kept (clamped to now).
+- **The server's redaction policy applies**, as at ingest, with the reports merged into
+  the bundle's `agentflight.redacted` map; under `reject`, a run with a rejected span is
+  refused whole. The run's hash is taken **after** the policy, so importing the same
+  bundle twice under a policy gives `unchanged`, not a conflict.
+- **Same run id already stored** (`--on-conflict`, `on_conflict=`):
+  - `skip-identical` (default): identical content is `unchanged`; different content is a
+    `conflict`, not written, with both hashes and each side's status, `last_seen_ns` and
+    event count in the reason (usually a run exported while still running). Nothing
+    picks a "newer" copy for you.
+  - `replace`: the bundle's copy replaces the stored run, in one transaction.
+  - `remap`: every run of the bundle gets a new id, `sha256("agentflight-import:" +
+    bundle_id + ":" + id)[:32]`, and links between them (parent run, replay source) are
+    rewritten. The same bundle remapped twice gives `unchanged`.
+  - `fail`: stop at the first run id that is already stored (even an identical one).
+- **Span ids:** the database would store the same span id under two runs, but import
+  refuses a run whose span id is already stored under another run, unless that run is a
+  copy of the same run (a remapped copy and its original). It never overwrites or merges
+  events.
+- **Links to runs that aren't in the bundle or the database are kept** as dangling ids, as
+  at ingest.
+- **Provenance:** the run span (or the first event, for a run without one) gets
+  `agentflight.import.bundle_id` and `agentflight.import.imported_at_ns`, and remapped
+  runs `agentflight.import.original_run_id`. They are protected from redaction and left
+  out of `content_sha256`, so an imported run exports with the same hash.
+- **Postgres can't store NUL characters** (`\u0000`) in JSON: a run that has one is
+  refused with the span and attribute named, before anything is written for it.
+- **Caps, checked while reading, before any work:** decompressed bytes
+  (`AGENTFLIGHT_MAX_IMPORT_BYTES` 128 MiB over HTTP, `--max-bytes` 4 GiB on the CLI), runs
+  (`AGENTFLIGHT_MAX_IMPORT_RUNS` 500 over HTTP, `--max-runs` 1,000 on the CLI), and
+  `AGENTFLIGHT_MAX_BODY_BYTES` for each line (and for the compressed HTTP body), so a gzip
+  bomb stops at the cap. Input that can't be read twice (stdin, the HTTP body) is copied to
+  an owner-only, unnamed temporary file first.
+- **SQLite has one writer at a time** (WAL too), and a run is written in one transaction,
+  so ingest waits while a run is written. On one machine that took about 18 ms per MiB
+  of bundle: 3.0 s for a 50,000-span run, 6.2 s for a 100,000-span run (327 MiB), and with
+  the 5 s busy timeout, 2 of about 2,000 ingest requests sent during that import failed
+  (`docs/benchmarks/import-sqlite-2026-11-29.md`). So the HTTP cap is 128 MiB; **import
+  very large runs into SQLite with the server stopped**, or use Postgres.
+
+| Setting | Default | Limit |
+| --- | --- | --- |
+| `AGENTFLIGHT_MAX_IMPORT_BYTES` | `134217728` (128 MiB) | Decompressed bytes of one bundle over HTTP (CLI: `--max-bytes`, default 4 GiB) |
+| `AGENTFLIGHT_MAX_IMPORT_RUNS` | `500` | Runs in one bundle over HTTP (CLI: `--max-runs`, default 1,000) |
+
 ## HTTP API
 
 The API is versioned by its `/v1` prefix. From 0.1.0 on, `/v1` only changes in ways
@@ -1203,6 +1287,7 @@ should ignore fields they don't know); a breaking change would mean `/v2`, serve
 | `GET` | `/v1/runs/{base_id}/diff/{head_id}` | read | [Compare two runs](#comparing-runs) (`RunDiff.to_dict()`). `payload_diffs=false` skips text diffs. `404` for an unknown or malformed id, `413` over `AGENTFLIGHT_MAX_DIFF_SPANS`/`AGENTFLIGHT_MAX_DIFF_CHARS`, `429` with `Retry-After` when `AGENTFLIGHT_MAX_CONCURRENT_DIFFS` diffs are running, `503` if the diff worker died |
 | `GET` | `/v1/runs/{run_id}/export` | read | The run as an [AgentFlight bundle](#export) (`application/x-ndjson`, `Content-Disposition` filename `agentflight-<id>.afb.jsonl`). `with_children`, `with_replay_source` add linked runs; `apply_policy=true` applies the server's redaction policy to the exported copy (`400` without one); `gzip=true` gzips it. `404` for an unknown or malformed id; `413` if the linked runs are more than `AGENTFLIGHT_MAX_EXPORT_RUNS` |
 | `GET` | `/v1/export` | read | Every run `GET /v1/runs` would list with the same filters, as one bundle; same options as above. `413` before streaming when more than `AGENTFLIGHT_MAX_EXPORT_RUNS` runs (linked runs included) would be exported |
+| `POST` | `/v1/import` | import | [Import a bundle](#import) (body: NDJSON or gzip). `on_conflict` (`skip-identical`, `remap`, `replace` (needs delete too), `fail`), `dry_run`, `atomic`. `200` with the per-run report when every run is stored, `409` with it when some run isn't, `400` for a malformed, truncated, corrupt or newer bundle and `413` over a cap (nothing written) |
 | `DELETE` | `/v1/runs/{run_id}` | delete | Delete a run and all its events (`204`, or `404`) |
 | `GET` | `/health` | none | Liveness (process is up) |
 | `GET` | `/ready` | none | Readiness (database reachable and migrated); 503 otherwise |
@@ -1278,7 +1363,9 @@ docker compose down --volumes
   from `/v1/spans` and OTLP before storing it, with replay refusing redacted inputs.
   Deferred: a viewer badge and run-level count, a command to redact stored runs.
 - **Next:** run diff (the Python API, the HTTP endpoint, the viewer page and the
-  `agentflight diff` command are on this branch), then export/import. Deferred: a demo, overhead
+  `agentflight diff` command), export and import (`agentflight-server export|import`,
+  the HTTP endpoints), for 0.4.0. Deferred: a client-side `agentflight export|import
+  --endpoint`, a demo, overhead
   on real (non-synthetic) agent runs, and a rate limit on failed keys.
 
 ## License
