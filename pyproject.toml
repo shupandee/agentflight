@@ -39,6 +39,7 @@ Issues = "https://github.com/shupandee/agentflight/issues"
 Changelog = "https://github.com/shupandee/agentflight/blob/main/CHANGELOG.md"
 
 [project.scripts]
+agentflight = "agentflight.cli:main"
 agentflight-server = "agentflight.server.cli:main"
 
 [project.optional-dependencies]
