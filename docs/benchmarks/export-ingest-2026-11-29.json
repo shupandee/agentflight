@@ -1,0 +1,62 @@
+{
+  "machine": [
+    "- Machine: Linux 6.12.113+ (x86_64), Intel(R) Xeon(R) Processor, 8 CPUs, 15.6 GiB RAM",
+    "- Python: CPython 3.13.5",
+    "- Packages: agentflight 0.3.0, SQLAlchemy 2.1.9"
+  ],
+  "results": [
+    {
+      "journal_mode": "delete",
+      "spans": 100000,
+      "db_bytes": 425410560,
+      "bundle_bytes": 343386636,
+      "read_transaction_ms": 7427.432880000197,
+      "export_alone_ms": 7909.558466999442,
+      "export_under_ingest_ms": 9024.238466000497,
+      "baseline": {
+        "requests": 200,
+        "p50_ms": 8.099564999611175,
+        "p99_ms": 12.292481999793381,
+        "max_ms": 15.671746000407438,
+        "failed": 0,
+        "failed_codes": []
+      },
+      "under_export": {
+        "requests": 130,
+        "p50_ms": 8.617484500064165,
+        "p99_ms": 3051.7924480000147,
+        "max_ms": 5016.002014000151,
+        "failed": 2,
+        "failed_codes": [
+          0,
+          500
+        ]
+      }
+    },
+    {
+      "journal_mode": "wal",
+      "spans": 100000,
+      "db_bytes": 425410560,
+      "bundle_bytes": 343386636,
+      "read_transaction_ms": 7795.702041000368,
+      "export_alone_ms": 8090.770191000047,
+      "export_under_ingest_ms": 17765.212831999634,
+      "baseline": {
+        "requests": 200,
+        "p50_ms": 5.8172755002487975,
+        "p99_ms": 11.327887999868835,
+        "max_ms": 13.296629000251414,
+        "failed": 0,
+        "failed_codes": []
+      },
+      "under_export": {
+        "requests": 1777,
+        "p50_ms": 8.295839000311389,
+        "p99_ms": 33.7557230004677,
+        "max_ms": 80.49029399990104,
+        "failed": 0,
+        "failed_codes": []
+      }
+    }
+  ]
+}
