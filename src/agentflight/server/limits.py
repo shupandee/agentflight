@@ -8,6 +8,7 @@ from typing import Any
 from fastapi import HTTPException
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from agentflight import jsonsafe
 from agentflight.server.schemas import SpanIn
 from agentflight.server.settings import Settings
 
@@ -89,8 +90,40 @@ def _size(value: Any) -> int:
     return len(json.dumps(value, ensure_ascii=False, default=str))
 
 
+def _content_problem(where: str, key: str, value: Any) -> str | None:
+    if jsonsafe.has_lone_surrogate(key) or jsonsafe.has_lone_surrogate(value):
+        return (
+            f"{where} {key[:255]!a} holds a lone UTF-16 surrogate (\\ud800-\\udfff "
+            "without its pair), which isn't valid Unicode"
+        )
+    limit = jsonsafe.MAX_DEPTH
+    if isinstance(value, (dict, list)) and jsonsafe.value_depth(value, limit) > limit:
+        return f"{where} {key[:255]!a} is nested more than {limit} levels deep"
+    return None
+
+
+def content_problem(span: SpanIn) -> str | None:
+    """Why this span's attributes can't be stored (a lone surrogate, which isn't valid
+    Unicode, or a value nested deeper than ``jsonsafe.MAX_DEPTH``), or None."""
+    for key, value in span.attributes.items():
+        problem = _content_problem("attribute", key, value)
+        if problem is not None:
+            return problem
+    for event in span.events:
+        for key, value in event.attributes.items():
+            problem = _content_problem("span event attribute", key, value)
+            if problem is not None:
+                return problem
+    return None
+
+
 def span_problem(span: SpanIn, settings: Settings) -> str | None:
-    """Why this span breaks a configured size limit, or None if it doesn't."""
+    """Why this span breaks a configured size limit or can't be stored
+    (:func:`content_problem`), or None."""
+    return _limit_problem(span, settings) or content_problem(span)
+
+
+def _limit_problem(span: SpanIn, settings: Settings) -> str | None:
     max_chars = settings.max_attribute_chars
     if len(span.attributes) > settings.max_attributes_per_span:
         return f"{len(span.attributes)} attributes; the limit is {settings.max_attributes_per_span}"
@@ -117,6 +150,9 @@ def check_spans(spans: list[SpanIn], settings: Settings) -> None:
             f"{len(spans)} spans in one batch; the limit is {settings.max_spans_per_batch}"
         )
     for i, span in enumerate(spans):
-        problem = span_problem(span, settings)
+        problem = _limit_problem(span, settings)
         if problem is not None:
             raise PayloadTooLarge(f"span {i} ({span.span_id}): {problem}")
+        problem = content_problem(span)
+        if problem is not None:
+            raise HTTPException(status_code=422, detail=f"span {i} ({span.span_id}): {problem}")

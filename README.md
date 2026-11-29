@@ -1060,6 +1060,15 @@ these bounds. With
 With `batch=False` every span is exported on its own as it ends, so there is nothing to
 split and a span end blocks for at most one `timeout`.
 
+Attribute values that can't be stored or read back are refused with `422` (the whole
+`POST /v1/spans` batch; one span at a time on `POST /v1/traces` and in an import): a lone
+UTF-16 surrogate (`"\ud800"` with no pair, which isn't valid Unicode) in an attribute or
+span event attribute key or value, or a structured value nested more than 100 levels deep
+(`[]` is one level). OTLP bodies can't carry a lone surrogate at all (protobuf strings are
+UTF-8; an OTLP JSON body holding one is a `400`). A payload *string* whose JSON text
+would decode to a lone surrogate (`'{"q": "\\ud800"}'`) or nest more than 100 levels is
+valid text and is stored; the API returns it as the stored string instead of decoding it.
+
 Span, span event and attribute names are limited to 255 characters (`422` above that). If
 you turn off the SDK's payload cap (`max_attr_chars=None`), raise
 `AGENTFLIGHT_MAX_ATTRIBUTE_CHARS` too, or large payloads will be rejected.
@@ -1286,7 +1295,13 @@ report comes back as JSON: `200` when every run is stored, `409` when some run i
   `500`), on ingest and every other endpoint, so the SDK keeps the spans to retry (or
   spools them) and OTLP exporters retry.
 - **One import at a time** per server process: a second `POST /v1/import` while one runs
-  gets `429` with `Retry-After`.
+  gets `429` with `Retry-After`. The lock is taken only once the whole body has been
+  received into the spill file (written from a worker thread, not the event loop), so a
+  slow or stalled upload never blocks another import; the `429` comes after the upload.
+  An aborted or over-cap upload closes (removes) its spill file and never takes the lock.
+- **Malformed input is refused, never a crash:** a bundle line nested more than 128
+  levels deep (checked before it is parsed) or holding a lone UTF-16 surrogate is a
+  `400` ("import refused, nothing written"), like any other malformed bundle.
 
 | Setting | Default | Limit |
 | --- | --- | --- |
@@ -1311,7 +1326,7 @@ should ignore fields they don't know); a breaking change would mean `/v2`, serve
 | `GET` | `/v1/runs/{base_id}/diff/{head_id}` | read | [Compare two runs](#comparing-runs) (`RunDiff.to_dict()`). `payload_diffs=false` skips text diffs. `404` for an unknown or malformed id, `413` over `AGENTFLIGHT_MAX_DIFF_SPANS`/`AGENTFLIGHT_MAX_DIFF_CHARS`, `429` with `Retry-After` when `AGENTFLIGHT_MAX_CONCURRENT_DIFFS` diffs are running, `503` if the diff worker died |
 | `GET` | `/v1/runs/{run_id}/export` | read | The run as an [AgentFlight bundle](#export) (`application/x-ndjson`, `Content-Disposition` filename `agentflight-<id>.afb.jsonl`). `with_children`, `with_replay_source` add linked runs; `apply_policy=true` applies the server's redaction policy to the exported copy (`400` without one); `gzip=true` gzips it. `404` for an unknown or malformed id; `413` if the linked runs are more than `AGENTFLIGHT_MAX_EXPORT_RUNS` |
 | `GET` | `/v1/export` | read | Every run `GET /v1/runs` would list with the same filters, as one bundle; same options as above. `413` before streaming when more than `AGENTFLIGHT_MAX_EXPORT_RUNS` runs (linked runs included) would be exported |
-| `POST` | `/v1/import` | import | [Import a bundle](#import) (body: NDJSON or gzip). `on_conflict` (`skip-identical`, `remap`, `replace` (needs delete too), `fail`), `dry_run`, `atomic`. `200` with the per-run report when every run is stored, `409` with it when some run isn't, `400` for a malformed, truncated, corrupt or newer bundle and `413` over a cap (nothing written), `429` with `Retry-After` while another import runs |
+| `POST` | `/v1/import` | import | [Import a bundle](#import) (body: NDJSON or gzip). `on_conflict` (`skip-identical`, `remap`, `replace` (needs delete too), `fail`), `dry_run`, `atomic`. `200` with the per-run report when every run is stored, `409` with it when some run isn't, `400` for a malformed, truncated, corrupt or newer bundle (including a line nested more than 128 levels or holding a lone surrogate) and `413` over a cap (nothing written), `429` with `Retry-After` while another import runs (checked after the body is received) |
 | `DELETE` | `/v1/runs/{run_id}` | delete | Delete a run and all its events (`204`, or `404`) |
 | `GET` | `/health` | none | Liveness (process is up) |
 | `GET` | `/ready` | none | Readiness (database reachable and migrated); 503 otherwise |

@@ -38,6 +38,7 @@ from dataclasses import field as _field
 from typing import Any, Literal
 
 from agentflight import attributes as A
+from agentflight import jsonsafe
 from agentflight.steps import STEP_KINDS, steps
 
 # Defaults chosen from the one-machine benchmark in docs/benchmarks/diff-caps-2026-11-29.md
@@ -233,12 +234,7 @@ class RunDiff:
 
 
 def _loads(value: Any) -> Any:
-    if isinstance(value, str):
-        try:
-            return json.loads(value)
-        except ValueError:
-            return value
-    return value
+    return jsonsafe.decode_or_keep(value)
 
 
 def _canonical(value: Any) -> str:

@@ -38,6 +38,7 @@ from pathlib import Path
 from typing import Any
 
 from agentflight import attributes as A
+from agentflight import jsonsafe
 
 REDACTED = "agentflight.redacted"
 """Span attribute (JSON) the server writes: what it redacted, by which rules."""
@@ -390,7 +391,8 @@ class Policy:
             if self._nothing_can_match(text, scope):
                 return text
             try:
-                parsed = json.loads(text)
+                # bounded nesting (deeper text is redacted as text, not parsed)
+                parsed = jsonsafe.loads(text)
             except ValueError:
                 parsed = _NOT_JSON
             if parsed is not _NOT_JSON and (json_hint or isinstance(parsed, (dict, list))):
@@ -398,7 +400,8 @@ class Policy:
                 result = self.redact_json(parsed, scope, changes, depth)
                 if changes.count == before:
                     return text  # unchanged: keep the original bytes
-                return json.dumps(result, ensure_ascii=False)
+                # \u escapes if it holds a lone surrogate, so it can be stored
+                return jsonsafe.dumps_text(result)
         return self.redact_text(text, scope, changes)
 
     def redact_value(
@@ -547,7 +550,7 @@ class SpanResult:
 def _truncated_keys(attributes: dict[str, Any]) -> set[str]:
     raw = attributes.get(A.TRUNCATED)
     try:
-        doc = json.loads(raw) if isinstance(raw, str) else raw
+        doc = jsonsafe.loads(raw) if isinstance(raw, str) else raw
     except ValueError:
         return set()
     return set(doc) if isinstance(doc, dict) else set()
@@ -556,7 +559,7 @@ def _truncated_keys(attributes: dict[str, Any]) -> set[str]:
 def _report(value: Any) -> dict[str, Any]:
     if isinstance(value, str):
         try:
-            value = json.loads(value)
+            value = jsonsafe.loads(value)
         except ValueError:
             return {}
     return value if isinstance(value, dict) else {}

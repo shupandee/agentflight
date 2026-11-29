@@ -42,6 +42,8 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import IO, Any, cast
 
+from agentflight import jsonsafe
+
 FORMAT = "agentflight-bundle"
 SCHEMA_VERSION = 1
 MEDIA_TYPE = "application/x-ndjson"
@@ -106,6 +108,12 @@ _SHA256 = re.compile(r"[0-9a-f]{64}")
 _GZIP_MAGIC = b"\x1f\x8b"
 
 
+_SURROGATE = (
+    "a string holds a lone UTF-16 surrogate (a \\ud800-\\udfff escape without its pair), "
+    "which isn't valid Unicode"
+)
+
+
 class BundleError(ValueError):
     """The bundle is malformed, truncated, corrupt, or from a newer AgentFlight."""
 
@@ -124,32 +132,45 @@ def _number(value: float) -> int | float:
     return value
 
 
-def normalize(value: Any) -> Any:
+MAX_LINE_DEPTH = 128
+"""Deepest nesting of objects and arrays in one bundle line. An attribute value may nest
+:data:`agentflight.jsonsafe.MAX_DEPTH` (100) levels at ingest, and a line wraps it in at
+most five more (line, event, span_events, span event, attributes)."""
+
+
+def normalize(value: Any, _depth: int = 0) -> Any:
     """``value`` with every integral float written as an integer (``-0.0`` as ``0``).
 
     Postgres stores JSON numbers as exact decimals, so a float such as ``1e20`` or ``2.0``
     can come back as an integer, while SQLite gives back the float. Hashing the integer on
     both sides keeps ``content_sha256`` the same. NaN and Infinity raise
-    :class:`BundleError`."""
+    :class:`BundleError`, and so does a value nested deeper than :data:`MAX_LINE_DEPTH`
+    (checked explicitly, never left to ``RecursionError``)."""
     if isinstance(value, float):
         return _number(value)
-    if isinstance(value, dict):
-        return {k: normalize(v) for k, v in value.items()}
-    if isinstance(value, list):
-        return [normalize(v) for v in value]
+    if isinstance(value, (dict, list)):
+        if _depth >= MAX_LINE_DEPTH:
+            raise BundleError(f"a value is nested more than {MAX_LINE_DEPTH} levels deep")
+        if isinstance(value, dict):
+            return {k: normalize(v, _depth + 1) for k, v in value.items()}
+        return [normalize(v, _depth + 1) for v in value]
     return value
 
 
 def canonical(value: Any) -> bytes:
     """Canonical JSON bytes: sorted keys, no spaces, characters (not ``\\u`` escapes),
     numbers normalized (:func:`normalize`)."""
-    return json.dumps(
+    text = json.dumps(
         normalize(value),
         sort_keys=True,
         ensure_ascii=False,
         separators=(",", ":"),
         allow_nan=False,
-    ).encode()
+    )
+    try:
+        return text.encode()
+    except UnicodeEncodeError as exc:
+        raise BundleError(_SURROGATE) from exc
 
 
 def _line(value: Mapping[str, Any]) -> bytes:
@@ -449,10 +470,19 @@ def read(
 
     for number, line in enumerate(lines, 1):
         _check(not ended, "data after the end record")
+        # Nesting is checked before parsing (json.loads recurses per level), and lone
+        # surrogates after: they decode, but can't be encoded, stored or hashed.
+        depth = jsonsafe.depth_over(line, MAX_LINE_DEPTH)
+        if depth is not None:
+            raise BundleError(
+                f"line {number} is nested {depth} levels deep; the limit is {MAX_LINE_DEPTH}"
+            )
         try:
             doc = json.loads(line)
         except ValueError as exc:
             raise BundleError(f"line {number} isn't valid JSON: {exc}") from exc
+        if jsonsafe.may_hold_surrogate_escape(line) and jsonsafe.has_lone_surrogate(doc):
+            raise BundleError(f"line {number}: {_SURROGATE}")
         _check(isinstance(doc, dict), f"line {number} isn't a JSON object")
         kind = doc.get("type")
         if number == 1:

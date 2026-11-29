@@ -129,6 +129,43 @@ All notable changes to AgentFlight. The HTTP API is versioned by its `/v1` prefi
 - `agentflight.redaction.merge_reports()` merges two `agentflight.redacted` maps.
 - Design for run diff and export/import: `docs/design/run-diff-export.md`.
 
+### Fixed
+
+- **Import: malformed bundles are refused instead of crashing the reader** (each was a
+  `500` on `POST /v1/import` and a traceback from the CLI; now a `BundleError`, so `400`
+  "import refused, nothing written" and CLI exit 2):
+  - a lone UTF-16 surrogate (`"\ud800"`), which raised `UnicodeEncodeError` while hashing;
+  - a value nested about 1,500 levels deep, which raised `RecursionError` in
+    `bundle.normalize`;
+  - a line of 200,000 `[`, which raised `RecursionError` in `json.loads`.
+  Bundle lines are limited to 128 levels of nesting (`bundle.MAX_LINE_DEPTH`), checked by
+  a linear scan before the line is parsed, and `bundle.normalize`/`bundle.canonical`
+  raise `BundleError` themselves. The scan runs only on lines with more than 128 `[`/`{`;
+  on one machine it took 0.27 s for a bracket-dense 16 MiB line (`json.loads` of the
+  same line: 0.37 s).
+- **`POST /v1/import` spools the body before taking the import lock**, so a slow or
+  stalled upload no longer makes every other import get `429`. Spill-file writes run in a
+  worker thread in 1 MiB batches instead of on the event loop. An aborted or over-cap
+  upload closes its spill file and never takes the lock.
+- **Ingest could store values the server couldn't read back:**
+  - a lone surrogate in an attribute or span event attribute (key or value) was a `500`
+    (nothing stored); it is now a `422` naming the attribute (OTLP: that span rejected);
+  - a structured attribute value nested deeply was stored, then broke reading the run
+    (about 500 levels) and export (about 1,000); values are now limited to 100 levels
+    (`422` above that). A run stored before this check with a value deeper than a bundle
+    line allows stops the export with a message naming the run;
+  - a payload or run metadata string whose JSON would decode to a lone surrogate (e.g.
+    `'{"q": "\\ud800"}'`, valid ASCII text) made `GET /v1/runs/{id}` (and ingest, for
+    metadata) a `500`. Such strings, and JSON text nested more than 100 levels, are now
+    returned as the stored string; redaction re-escapes surrogates in JSON it rewrites.
+
+### Behaviour changes
+
+- Ingest answers `422` for a lone surrogate or an attribute value nested more than 100
+  levels (see Fixed). On `POST /v1/spans` these are `422`, not `413` (size limits are
+  still `413`).
+- A second `POST /v1/import` gets its `429` after its body has been uploaded, not before.
+
 ### Changed
 
 - **License:** AgentFlight is now licensed under the Apache License, Version 2.0
