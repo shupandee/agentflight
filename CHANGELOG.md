@@ -65,21 +65,30 @@ All notable changes to AgentFlight. The HTTP API is versioned by its `/v1` prefi
   `Retry-After`; `--local` diffs the fetched runs on this machine; a `404` for the
   endpoint itself is reported as an old server, not a missing run.
 - **`Recording.diff(other, options=None)`**: `diff_runs(self.run, other.run, options)`.
-- **Run export:** `agentflight-server export [RUN_ID ...] [filters] [-o FILE]` (directly on
-  the database, like `cleanup`) and `GET /v1/runs/{id}/export` and `GET /v1/export` (read
+- **Run export** (the bundle format is **unstable until 0.4.0**):
+  `agentflight-server export [RUN_ID ...] [filters] [-o FILE]` (directly on the
+  database, like `cleanup`) and `GET /v1/runs/{id}/export` and `GET /v1/export` (read
   permission) write stored runs to a versioned JSONL bundle (`schema_version: 1`, header,
   run lines followed by their events, an end record with counts and a sha256; optionally
-  gzipped). Values are exported as stored, without derived columns or totals; each run
-  has a `content_sha256` that is the same on SQLite and Postgres. Events are streamed in
-  chunks. Linked runs only with `--with-children`/`--with-replay-source`. Nothing is
+  gzipped). Values are exported as stored, without derived columns or totals. Each run
+  has a `content_sha256` over canonical JSON with integral floats written as integers, so
+  it is the same on SQLite and Postgres. Each run is read in its own read transaction
+  (REPEATABLE READ on Postgres, BEGIN on SQLite), so a run still being recorded exports
+  consistently; events are streamed in chunks and spooled per run. Linked runs only with
+  `--with-children`/`--with-replay-source`, and they count toward the cap: the CLI refuses
+  more than `--max-runs` (1,000) runs and says how many matched; the API refuses more
+  than `AGENTFLIGHT_MAX_EXPORT_RUNS` (500) with `413` before streaming. Nothing is
   re-redacted unless `--redaction-file` (or `apply_policy=true`) is given; it changes the
-  file only and is recorded in the header. The CLI refuses an unmigrated database, and
-  more than `--max-runs` (1,000) matching runs. The format and reader are in
-  `agentflight.bundle`. Import comes in the next PR.
+  file only and is recorded in the header. The CLI refuses an unmigrated database. The
+  format and reader are in `agentflight.bundle`. Import comes in the next PR.
 - `agentflight.redaction.merge_reports()` merges two `agentflight.redacted` maps.
 - Design for run diff and export/import: `docs/design/run-diff-export.md`.
 
 ### Changed
+
+- The viewer's security headers are added by a plain ASGI middleware instead of
+  `@app.middleware("http")`, which ended a failed streamed response cleanly; an aborted
+  export now reaches the client as an incomplete transfer.
 
 - SQLite now stores JSON columns with non-ASCII characters as they are (not `\uXXXX`
   escapes), so the diff size count is the same on SQLite and Postgres. Existing rows are
