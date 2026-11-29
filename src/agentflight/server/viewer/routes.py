@@ -414,8 +414,12 @@ class ViewerHeaders:
             await self.app(scope, receive, send)
             return
 
+        started = False
+
         async def with_headers(message: Message) -> None:
+            nonlocal started
             if message["type"] == "http.response.start":
+                started = True
                 headers = MutableHeaders(scope=message)
                 headers.update(SECURITY_HEADERS)
                 if not path.startswith("/ui/static/"):
@@ -424,7 +428,23 @@ class ViewerHeaders:
                     headers["Cache-Control"] = "no-store"
             await send(message)
 
-        await self.app(scope, receive, with_headers)
+        try:
+            await self.app(scope, receive, with_headers)
+        except Exception:
+            # An unhandled error reaches Starlette's outermost error middleware, outside
+            # this one, whose 500 page would go out without these headers. Send the 500
+            # here (with them) and re-raise, so the error is still logged.
+            if started:
+                raise
+            await with_headers(
+                {
+                    "type": "http.response.start",
+                    "status": 500,
+                    "headers": [(b"content-type", b"text/plain; charset=utf-8")],
+                }
+            )
+            await send({"type": "http.response.body", "body": b"Internal Server Error"})
+            raise
 
 
 def install_viewer(app: FastAPI, settings: Settings) -> None:
