@@ -37,24 +37,41 @@ All notable changes to AgentFlight. The HTTP API is versioned by its `/v1` prefi
   `AGENTFLIGHT_MAX_DIFF_SPANS` (default 10,000) or `AGENTFLIGHT_MAX_DIFF_CHARS` (default
   32 Mi, half the library's `max_chars`, chosen from a one-machine memory measurement in
   `docs/benchmarks/diff-memory-2026-11-29.md`, `scripts/bench_diff_memory.py`). At most
-  `AGENTFLIGHT_MAX_CONCURRENT_DIFFS` (default 2) diffs run at once per process; more get
-  `429` with `Retry-After: 2` straight away.
+  `AGENTFLIGHT_MAX_CONCURRENT_DIFFS` (default 2) diffs run at once per server process
+  (so `N` workers allow `N × 2` diffs and `N ×` the memory); more get `429` with
+  `Retry-After: 2` straight away. The `413` message gives the run's measured size, the
+  limit, and that the count is characters of stored JSON, keys and quotes included.
+  Diffs run in worker processes, one per slot (`AGENTFLIGHT_DIFF_PROCESSES=false` for a
+  thread), so they don't stall span ingest (one-machine numbers in
+  `docs/benchmarks/diff-ingest-2026-11-29.md`, `scripts/bench_diff_ingest.py`); a worker
+  that dies is a `503`. A diff of an unfinished run reports `unfinished` and a warning. A
+  run diffed with itself is answered from its span ids, without loading payloads.
 - **Viewer: compare runs.** `/ui/diff?base=…&head=…` shows matched spans as a tree with
   what changed, added and removed spans, run-level changes, and a panel with a pair's
   values and text diffs (loaded on demand). Values redacted or truncated on either side
   are shown as "not comparable", and a value redacted on one side is shown on neither.
-  Replays and forks link to a diff with their source run ("Compare with source run"), and
-  the run list has Base and Head columns to pick two runs. Without both ids the page is a
-  form; an unknown or malformed id is a 404 page. Everything recorded is escaped, and the
+  Replays and forks link to a diff with their source run ("Compare with source run").
+  On the run list, "Use as base" picks a run (kept in the URL across paging and filters)
+  and "Compare as head" opens the diff. Without both ids the page is a GET form that only
+  builds a link; an unknown or malformed id is a 404 page. A span pair's panel loads only
+  its two spans (404 if a span isn't in its run) and doesn't take a diff slot. Unfinished
+  runs get a banner. Everything recorded is escaped, and the
   Content-Security-Policy is unchanged.
 - **`agentflight diff BASE HEAD`** (new `agentflight` command): compares two run ids on a
   server (`--endpoint`/`AGENTFLIGHT_ENDPOINT`, `--api-key`/`AGENTFLIGHT_API_KEY`) or two
   saved runs offline, prints a summary or `--json`, and exits 0 same, 1 different, 3 not
-  comparable (1 with `--strict`), 2 on errors. `--no-payloads` skips text diffs.
+  comparable (1 with `--strict`), 2 on errors (`413` and `429` included). `--no-payloads`
+  skips text diffs. A `429` is retried `--retries` times (default 3) honouring
+  `Retry-After`; `--local` diffs the fetched runs on this machine; a `404` for the
+  endpoint itself is reported as an old server, not a missing run.
 - **`Recording.diff(other, options=None)`**: `diff_runs(self.run, other.run, options)`.
 - Design for run diff and export/import: `docs/design/run-diff-export.md`.
 
 ### Changed
+
+- SQLite now stores JSON columns with non-ASCII characters as they are (not `\uXXXX`
+  escapes), so the diff size count is the same on SQLite and Postgres. Existing rows are
+  unchanged.
 
 - The definition of a replay step moved from `agentflight.replayer` to the new
   `agentflight.steps`, so replay and diff share it. `agentflight.replayer.Step` and

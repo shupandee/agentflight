@@ -54,8 +54,8 @@ the same machine.
 - The server counts characters with one SQL sum over the stored JSON text, before loading
   anything. That count includes JSON keys, quotes and escapes, so it is above the library's
   `stored_size`: by 1.4% to 2.6% for the 1,001-span runs, 3.0% to 8.6% for the larger
-  10,001-span runs, and 2.2x for the 10,001 short-span run, where keys dominate. The server limit is therefore a little stricter than the same
-  number given to the library.
+  10,001-span runs, and 2.2x for the 10,001 short-span run, where keys dominate. The server limit is therefore a little
+  stricter than the same number given to the library.
 
 ## Server defaults chosen from this
 
@@ -68,8 +68,19 @@ the same machine.
 The server's character default is half the library's 64 Mi: the library default is kept
 for scripts and the CLI with saved runs, where the caller owns the memory, while a server
 runs diffs on behalf of anyone with read permission. Diffs over the concurrency limit get
-429 with `Retry-After: 2` immediately; nothing queues. The viewer's pair panel recomputes
-the diff with payloads, so each panel open costs one diff and takes a slot.
+429 with `Retry-After: 2` immediately; nothing queues. (Updated after review: the
+viewer's pair panel now loads only its two spans and takes no slot.)
+
+Notes added after the PR 2 review:
+
+- The 10,001-span rows are one span over the default `AGENTFLIGHT_MAX_DIFF_SPANS`
+  (10,000), and the "32 Mi" rows slightly over 32 Mi by the server's count, so the server
+  would refuse them with 413; they bound the worst case accepted at the defaults from
+  just above.
+- These figures are per diff in one process. Diffs now run in worker processes (one per
+  slot, see `diff-ingest-2026-11-29.md`), each about 80 MiB resident after imports on
+  this machine before a diff adds the figures above. All limits are per server process:
+  `N` server workers allow `N × 2` diffs and `N ×` this memory.
 
 Peak resident memory is what the process needed; CPython may keep some of it after the
 diff instead of returning it to the operating system.
