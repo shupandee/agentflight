@@ -23,7 +23,12 @@ from agentflight.redaction import Policy, PolicyError
 from agentflight.server import diffing, export, importer, otlp, service
 from agentflight.server.auth import RedactingFilter, authorize, require
 from agentflight.server.db import make_engine, session_factory
-from agentflight.server.limits import BodySizeLimit, PayloadTooLarge, check_spans
+from agentflight.server.limits import (
+    BodySizeLimit,
+    PayloadTooLarge,
+    check_spans,
+    split_unstorable,
+)
 from agentflight.server.schemas import (
     EventOut,
     IngestRequest,
@@ -210,14 +215,18 @@ def create_app(engine: Engine | None = None, settings: Settings | None = None) -
     @app.post("/v1/spans", response_model=IngestResponse, status_code=202, dependencies=[CanIngest])
     def ingest(body: IngestRequest, session: SessionDep) -> IngestResponse:
         check_spans(body.spans, settings)
-        stripped = service.strip_import_attributes(body.spans)
-        redacted = service.redact_spans(policy, body.spans, settings.max_attribute_chars)
+        # A span that can't be stored (lone surrogate, nesting over the limit) is rejected
+        # on its own; the rest of the batch is stored (202 with rejected/error_message).
+        spans, rejected = split_unstorable(body.spans)
+        stripped = service.strip_import_attributes(spans)
+        redacted = service.redact_spans(policy, spans, settings.max_attribute_chars)
+        rejected += redacted.rejected
         run_ids = service.ingest_spans(session, redacted.spans) if redacted.spans else []
         return IngestResponse(
             accepted=len(redacted.spans),
             runs=run_ids,
-            rejected=len(redacted.rejected),
-            error_message=_join_errors(redacted.rejected) if redacted.rejected else None,
+            rejected=len(rejected),
+            error_message=_join_errors(rejected) if rejected else None,
             stripped_attributes=stripped,
         )
 

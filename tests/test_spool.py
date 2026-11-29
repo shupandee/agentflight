@@ -26,7 +26,7 @@ from sqlalchemy import Engine
 import agentflight
 from agentflight import _spool
 from agentflight._spool import SUFFIX, Spool
-from agentflight.exporter import AgentFlightExporter, span_to_dict
+from agentflight.exporter import AgentFlightExporter, _ExportState, _Outcome, span_to_dict
 from agentflight.server import create_app
 from agentflight.server.settings import Settings
 
@@ -134,6 +134,94 @@ def test_transport_errors_and_timeouts_are_spooled(spool: Spool) -> None:
 def test_permanent_rejections_are_not_spooled(server: Server, spool: Spool, status: int) -> None:
     server.status = status
     server.exporter(spool).export(spans("a"))
+    assert spool.pending_spans() == 0
+
+
+def test_422_is_sent_once_and_dropped_not_retried_or_spooled(
+    server: Server, spool: Spool, caplog: pytest.LogCaptureFixture
+) -> None:
+    exporter = server.exporter(spool)
+    server.status = 422
+    assert exporter.export(spans("a", "b")) is SpanExportResult.FAILURE
+    assert server.requests == 1  # no retry within the export
+    assert spool.pending_spans() == 0 and not spool.directory.exists()  # nothing written
+    assert "failed to export 2 of 2 spans: HTTP 422" in caplog.text
+    assert "spooled" not in caplog.text
+    server.status = 202
+    exporter.export(spans("c"))
+    assert server.requests == 2 and server.names == ["c"]  # "a", "b" are never re-sent
+
+
+def test_a_spooled_batch_answered_422_on_replay_is_dropped(server: Server, spool: Spool) -> None:
+    exporter = server.exporter(spool)
+    server.status = 503
+    exporter.export(spans("old"))
+    assert spool.pending_spans() == 1
+    server.status = 422  # the replay of "old" is refused for good
+    exporter.export([])
+    assert spool.pending_spans() == 0 and spool_files(spool) == []
+    requests = server.requests
+    server.status = 202
+    exporter.export([])
+    assert server.requests == requests + 1 and server.names == []  # not replayed again
+
+
+@pytest.mark.parametrize("bad", ["a\ud800b", float("nan"), float("inf")])
+def test_a_span_that_cant_be_encoded_is_dropped_alone_not_spooled(
+    server: Server, spool: Spool, caplog: pytest.LogCaptureFixture, bad: Any
+) -> None:
+    """A lone surrogate (not UTF-8) or NaN/Infinity (not JSON) fails while the body is
+    encoded, before anything is sent. Only that span is dropped; it used to be spooled
+    with the whole batch and fail the same way on every replay."""
+    items = [span_to_dict(s) for s in spans("good1", "bad", "good2")]
+    items[1]["attributes"]["x"] = bad
+    state, out = _ExportState(32), _Outcome()
+    server.exporter(spool)._send(items, state, out)
+    assert server.names == ["good1", "good2"] and server.requests == 1
+    assert (out.retry, out.lost, state.aborted) == ([], 1, None)
+    assert out.why is not None and "can't be encoded as JSON" in out.why
+    assert "\ud800" not in out.why and "nan" not in out.why  # no values in the reason
+
+
+def test_a_spooled_span_that_cant_be_encoded_no_longer_blocks_the_spool(
+    server: Server, spool: Spool
+) -> None:
+    """A batch spooled by an older SDK with a lone surrogate in it: on replay the span is
+    dropped, the rest is sent, and the file is gone."""
+    items = [span_to_dict(s) for s in spans("old1", "bad", "old2")]
+    items[1]["status_message"] = "ValueError: \ud800"
+    assert spool.put(items)
+    assert server.exporter(spool).export(spans("new")) is SpanExportResult.SUCCESS
+    assert server.names == ["old1", "old2", "new"]
+    assert spool.pending_spans() == 0 and spool_files(spool) == []
+
+
+def test_unstorable_spans_in_a_real_batch_are_rejected_alone(
+    engine: Engine, spool: Spool, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Against the real server, a span with a value nested past the limit is rejected on
+    its own (202, ``rejected: 1``); the SDK logs it and neither retries nor spools it."""
+    from agentflight import jsonsafe
+
+    deep: Any = "leaf"
+    for _ in range(jsonsafe.MAX_DEPTH + 1):
+        deep = [deep]
+    with TestClient(create_app(engine, Settings(auth_disabled=True))) as api:
+        exporter = AgentFlightExporter(client=api, spool=spool)
+        good = spans("good1", "good2")
+        bad = span_to_dict(spans("bad")[0])
+        bad["attributes"]["x"] = deep
+        items = [span_to_dict(good[0]), bad, span_to_dict(good[1])]
+        state, out = _ExportState(32), _Outcome()
+        exporter._send(items, state, out)
+        assert (out.retry, out.lost, state.rejected) == ([], 0, 1)
+        assert "nested more than" in state.rejected_why
+        names = {
+            e["name"]
+            for r in api.get("/v1/runs").json()["runs"]
+            for e in api.get(f"/v1/runs/{r['id']}").json()["events"]
+        }
+        assert names == {"good1", "good2"}
     assert spool.pending_spans() == 0
 
 

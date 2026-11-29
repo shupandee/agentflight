@@ -1,6 +1,8 @@
-"""Ingest refuses what can't be stored or read back: lone UTF-16 surrogates and values
-nested deeper than jsonsafe.MAX_DEPTH (422). Read and export paths survive stored text
-that decodes to either (an escaped surrogate in a payload string, legacy deep values)."""
+"""Ingest refuses spans that can't be stored or read back: lone UTF-16 surrogates and
+values nested deeper than jsonsafe.MAX_DEPTH. Only those spans are rejected (202 with
+``rejected``/``error_message``); the rest of the batch is stored. Read and export paths
+survive stored text that decodes to either (an escaped surrogate in a payload string,
+legacy deep values)."""
 
 from __future__ import annotations
 
@@ -59,7 +61,7 @@ def nested(depth: int) -> Any:
         ),
     ],
 )
-def test_ingest_refuses_a_lone_surrogate_with_422(
+def test_ingest_rejects_only_the_span_with_a_lone_surrogate(
     client: TestClient, attrs: str, where: str
 ) -> None:
     good = json.dumps(span(T, "1"))
@@ -68,26 +70,54 @@ def test_ingest_refuses_a_lone_surrogate_with_422(
         f'"start_time_ns": 1, "end_time_ns": 2, {attrs}}}'
     )
     resp = raw_post(client, f'{{"spans": [{good}, {bad}]}}')
-    assert resp.status_code == 422, resp.text
-    detail = resp.json()["detail"]
-    assert f"span 1 ({'0' * 16}): {where}" in detail
-    assert "lone UTF-16 surrogate" in detail
-    assert client.get("/v1/runs").json()["total"] == 0  # the whole batch is refused
+    assert resp.status_code == 202, resp.text
+    body = resp.json()
+    assert body["accepted"] == 1 and body["rejected"] == 1
+    assert f"span 1 ({'0' * 16}): {where}" in body["error_message"]
+    assert "lone UTF-16 surrogate" in body["error_message"]
+    events = client.get(f"/v1/runs/{T}").json()["events"]
+    assert [e["span_id"] for e in events] == [span(T, "1")["span_id"]]  # the good span
 
 
-def test_ingest_refuses_values_nested_deeper_than_the_limit(
+def test_ingest_rejects_only_the_span_nested_deeper_than_the_limit(
     client: TestClient, engine: Engine
 ) -> None:
     limit = jsonsafe.MAX_DEPTH
-    deep = root(attributes={"x": nested(limit + 1)})
-    resp = client.post("/v1/spans", json={"spans": [deep]})
-    assert resp.status_code == 422
-    assert f"attribute 'x' is nested more than {limit} levels deep" in resp.json()["detail"]
-    assert client.get("/v1/runs").json()["total"] == 0
+    deep = span(T, "2", attributes={"x": nested(limit + 1)})
+    resp = client.post("/v1/spans", json={"spans": [root(), deep, span(T, "3")]})
+    assert resp.status_code == 202, resp.text
+    body = resp.json()
+    assert body["accepted"] == 2 and body["rejected"] == 1
+    assert (
+        f"span 1 ({deep['span_id']}): attribute 'x' is nested more than {limit}"
+        in (body["error_message"])
+    )
+    stored = {e["span_id"] for e in client.get(f"/v1/runs/{T}").json()["events"]}
+    assert deep["span_id"] not in stored and len(stored) == 2
     # exactly at the limit: stored, read back, exported and imported unchanged
     ok = root(attributes={"x": nested(limit)})
-    assert client.post("/v1/spans", json={"spans": [ok]}).status_code == 202
+    assert client.post("/v1/spans", json={"spans": [ok]}).json()["rejected"] == 0
     assert client.get(f"/v1/runs/{T}").json()["events"][0]["attributes"]["x"] == nested(limit)
+
+
+def test_mixed_batch_rejects_each_bad_span_and_stores_the_rest(client: TestClient) -> None:
+    """A surrogate span and a too-deep span in one batch with valid spans: both bad ones
+    are named in error_message, the valid ones are stored, nothing else is lost."""
+    limit = jsonsafe.MAX_DEPTH
+    sur = (
+        f'{{"trace_id": "{T}", "span_id": "{"4" * 16}", "name": "s", '
+        r'"start_time_ns": 1, "end_time_ns": 2, "attributes": {"x": "a\ud800"}}'
+    )
+    deep = json.dumps(span(T, "2", attributes={"y": nested(limit + 1)}))
+    spans = [json.dumps(root()), sur, json.dumps(span(T, "1")), deep, json.dumps(span(T, "3"))]
+    resp = raw_post(client, '{"spans": [' + ", ".join(spans) + "]}")
+    assert resp.status_code == 202, resp.text
+    body = resp.json()
+    assert (body["accepted"], body["rejected"]) == (3, 2)
+    assert f"span 1 ({'4' * 16}): attribute 'x' holds a lone UTF-16" in body["error_message"]
+    assert "span 3 (" in body["error_message"] and "nested more than" in body["error_message"]
+    run = client.get(f"/v1/runs/{T}").json()
+    assert run["event_count"] == 3
 
 
 def test_depth_limit_round_trips_through_export_and_import(engine: Engine, source: Engine) -> None:
