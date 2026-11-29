@@ -1266,7 +1266,9 @@ report comes back as JSON: `200` when every run is stored, `409` when some run i
     copy (`agentflight.run.parent_run_id`, `agentflight.replay.source_run`; the run has no
     parent and no replay source here) and the bundle's value is kept in
     `agentflight.import.original_parent_run_id` or
-    `agentflight.import.original_replay_source_run`. The rest of the record
+    `agentflight.import.original_replay_source_run`, only if it is a well-formed run id
+    (32 lowercase hex characters; these keys are never redacted, so any other value is
+    dropped with the link). The rest of the record
     (`agentflight.run.parent_span_id`, `agentflight.replay.mode`, steps) is kept as it is.
   - `fail`: stop at the first run id that is already stored (even an identical one).
 - **Span ids:** the database would store the same span id under two runs, but import

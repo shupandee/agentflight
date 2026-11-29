@@ -74,7 +74,7 @@ def parse_filters(params: Mapping[str, str]) -> FilterForm:
         status = None
     has_errors = {"": None, "yes": True, "no": False}.get(values["has_errors"])
     parent = values["parent"].lower() or None
-    if parent and not _RUN_ID.match(parent):
+    if parent and not _RUN_ID.fullmatch(parent):
         form.errors.append("Parent run must be a 32-character run id.")
         parent = None
     has_parent = {"": None, "true": True, "false": False}.get(values["has_parent"])

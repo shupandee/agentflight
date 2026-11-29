@@ -3,24 +3,31 @@ reasons describe stored runs only to a key that may read them."""
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
+import pytest
 from sqlalchemy import Engine
 
+from agentflight import attributes as A
 from agentflight.server import importer, service
 from agentflight.server.db import session_factory
+from agentflight.server.models import Run
 from agentflight.server.schemas import SpanIn
 from agentflight.server.settings import parse_api_keys
 from tests.test_export import export_bytes
 from tests.test_import import (
+    C_RUN,
     IMPORT_KEY,
     P_RUN,
+    R_RUN,
     X_RUN,
     do_import,
     hash_of,
     importer_app,
     new_engine,
     post,
+    root_attrs,
     run_ids,
     run_spans,
     source,
@@ -163,3 +170,87 @@ def test_cli_and_library_keep_full_reasons(engine: Engine, source: Engine) -> No
     assert outcome.reason is not None and "stored content_sha256" in outcome.reason
     (brief,) = do_import(engine, data, details=False).runs
     assert brief.reason == "stored with different content"
+
+
+# --- review 4: what the never-redacted original_* keys may hold, and dry runs --------------
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "sk-live-not-a-run-id-but-a-secret",
+        X_RUN.upper(),  # run ids are lowercase hex
+        X_RUN + "\n",  # `$` alone would let this through
+        X_RUN[:31],
+        X_RUN + "0",
+        12345,
+        {"run": X_RUN},
+        [X_RUN],
+        None,
+    ],
+)
+def test_remap_keeps_only_a_well_formed_external_run_id(
+    engine: Engine, source: Engine, value: Any
+) -> None:
+    """agentflight.import.original_* skip redaction, so a malformed value (which could
+    be anything, a secret included) is dropped with the link, never copied there."""
+    store(source, C_RUN, ["child"], **{A.RUN_PARENT_RUN_ID: value})
+    store(source, R_RUN, ["one"], **{A.REPLAY_SOURCE_RUN: value, A.REPLAY_MODE: "replay"})
+    data = export_bytes(source, [C_RUN, R_RUN])
+    report = do_import(engine, data, on_conflict="remap")
+    assert report.ok
+    for run in report.runs:
+        attrs = root_attrs(engine, str(run.stored_id))
+        for key in (
+            A.RUN_PARENT_RUN_ID,
+            A.REPLAY_SOURCE_RUN,
+            A.IMPORT_ORIGINAL_PARENT_RUN_ID,
+            A.IMPORT_ORIGINAL_REPLAY_SOURCE_RUN,
+        ):
+            assert key not in attrs
+    if isinstance(value, str):
+        assert value not in json.dumps([root_attrs(engine, str(r.stored_id)) for r in report.runs])
+
+
+def test_remap_keeps_a_well_formed_external_run_id(engine: Engine, source: Engine) -> None:
+    store(source, C_RUN, ["child"], **{A.RUN_PARENT_RUN_ID: X_RUN})
+    report = do_import(engine, export_bytes(source, [C_RUN]), on_conflict="remap")
+    (run,) = report.runs
+    assert root_attrs(engine, str(run.stored_id))[A.IMPORT_ORIGINAL_PARENT_RUN_ID] == X_RUN
+
+
+def test_dry_run_reasons_are_masked_like_a_real_import(engine: Engine, source: Engine) -> None:
+    data = _conflict(engine, source)  # P_RUN stored with different content
+    stored = str(hash_of(engine, P_RUN))
+    store(engine, X_RUN, ["mine"])
+    forged_engine = new_engine()
+    ingest(forged_engine, impostor(X_RUN))
+    forged = export_bytes(forged_engine, [X_RUN])
+    with importer_app(engine, scoped_keys=REVIEW_KEYS) as c:
+        for dry_run in ("true", "false"):
+            resp = post(c, data, key=IMPORT_KEY, dry_run=dry_run)
+            assert resp.status_code == 409
+            (run,) = resp.json()["runs"]
+            assert run["reason"] == "stored with different content"
+            assert stored not in resp.text and "last_seen" not in resp.text
+            resp = post(c, forged, key=IMPORT_KEY, on_conflict="remap", dry_run=dry_run)
+            (run,) = resp.json()["runs"]
+            assert run["status"] == importer.REFUSED
+            assert "already stored under another run" in run["reason"]
+            assert f"run {X_RUN}" not in resp.text
+        # the same dry runs with read permission give the details
+        resp = post(c, data, key=IMPORT_READ_KEY, dry_run="true")
+        assert f"stored content_sha256 {stored}" in resp.json()["runs"][0]["reason"]
+        resp = post(c, forged, key=IMPORT_READ_KEY, on_conflict="remap", dry_run="true")
+        assert f"already stored under run {X_RUN}" in resp.json()["runs"][0]["reason"]
+    assert run_ids(engine) == {P_RUN, X_RUN}
+
+
+def test_ingest_ignores_a_parent_id_with_a_trailing_newline(engine: Engine, source: Engine) -> None:
+    """Ids are matched whole: ``re.match`` with ``$`` let "<id>\\n" into parent_run_id,
+    and the bundle reader then refused the exported run."""
+    store(source, C_RUN, ["child"], **{A.RUN_PARENT_RUN_ID: X_RUN + "\n"})
+    with session_factory(source)() as session:
+        run = session.get(Run, C_RUN)
+        assert run is not None and run.parent_run_id is None
+    assert do_import(engine, export_bytes(source, [C_RUN])).ok

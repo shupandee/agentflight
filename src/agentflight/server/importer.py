@@ -652,15 +652,19 @@ class _Writer:
             # Links to runs in the bundle follow their remapped ids. A link to a run that
             # isn't in the bundle is cleared: every run of a remap import gets a new id, so
             # the old one may name an unrelated run here. The bundle's value is kept as
-            # provenance (agentflight.import.original_*), outside the content hash.
+            # provenance (agentflight.import.original_*), outside the content hash. Those
+            # keys are never redacted, so only a well-formed run id is kept; any other
+            # value is dropped with the link.
             for key, original in _EXTERNAL_LINKS:
                 if key not in attributes:
                     continue
                 value = attributes[key]
                 if isinstance(value, str) and value in self.id_map:
                     attributes[key] = self.id_map[value]
-                else:
-                    pending.external[original] = attributes.pop(key)
+                    continue
+                del attributes[key]
+                if isinstance(value, str) and service._RUN_ID.fullmatch(value):
+                    pending.external[original] = value
         event = {**event, "attributes": attributes}
         if self.job.policy is not None:
             try:

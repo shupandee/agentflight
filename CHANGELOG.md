@@ -109,7 +109,8 @@ All notable changes to AgentFlight. The HTTP API is versioned by its `/v1` prefi
     any bundle; changed content is a second copy) or `fail`. With `remap`, a parent run or
     replay source outside the bundle is cleared in the copy (it could name an unrelated
     local run) and kept in `agentflight.import.original_parent_run_id` /
-    `agentflight.import.original_replay_source_run`.
+    `agentflight.import.original_replay_source_run` (only a well-formed run id; these
+    keys are never redacted, so any other value is dropped).
   - A span id already stored under another run refuses the run, unless that run is a
     copy of the same run and the stored span is the same span (parent span, kind, name,
     start time); events are never overwritten. The check runs in the run's write transaction,
@@ -164,6 +165,11 @@ All notable changes to AgentFlight. The HTTP API is versioned by its `/v1` prefi
     `'{"q": "\\ud800"}'`, valid ASCII text) made `GET /v1/runs/{id}` (and ingest, for
     metadata) a `500`. Such strings, and JSON text nested more than 100 levels, are now
     returned as the stored string; redaction re-escapes surrogates in JSON it rewrites.
+
+- **Ingest matched run and span ids with `re.match` and `$`,** so an
+  `agentflight.run.parent_run_id` ending in a newline was stored as the run's parent and
+  the exported bundle was then refused. Ids are now matched whole (also in the viewer and
+  the SDK's parent context).
 
 ### Behaviour changes
 
