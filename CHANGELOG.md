@@ -30,6 +30,28 @@ All notable changes to AgentFlight. The HTTP API is versioned by its `/v1` prefi
     character limit raises `DiffTooLarge`. `max_diff_lines=200` and `max_paths=50` are
     presentation picks (not benchmarked) and are adjustable too. The defaults come from a one-machine benchmark,
     `scripts/bench_diff.py`; results are in `docs/benchmarks/diff-caps-2026-11-29.md`.
+- **Run diff on the server:** `GET /v1/runs/{base_id}/diff/{head_id}` (read permission)
+  returns `RunDiff.to_dict()` for two stored runs; `payload_diffs=false` skips text diffs.
+  An unknown or malformed run id is `404`. Limits are checked before any payload is
+  loaded, from the run's span count and one SQL sum of its stored JSON text: `413` over
+  `AGENTFLIGHT_MAX_DIFF_SPANS` (default 10,000) or `AGENTFLIGHT_MAX_DIFF_CHARS` (default
+  32 Mi, half the library's `max_chars`, chosen from a one-machine memory measurement in
+  `docs/benchmarks/diff-memory-2026-11-29.md`, `scripts/bench_diff_memory.py`). At most
+  `AGENTFLIGHT_MAX_CONCURRENT_DIFFS` (default 2) diffs run at once per process; more get
+  `429` with `Retry-After: 2` straight away.
+- **Viewer: compare runs.** `/ui/diff?base=…&head=…` shows matched spans as a tree with
+  what changed, added and removed spans, run-level changes, and a panel with a pair's
+  values and text diffs (loaded on demand). Values redacted or truncated on either side
+  are shown as "not comparable", and a value redacted on one side is shown on neither.
+  Replays and forks link to a diff with their source run ("Compare with source run"), and
+  the run list has Base and Head columns to pick two runs. Without both ids the page is a
+  form; an unknown or malformed id is a 404 page. Everything recorded is escaped, and the
+  Content-Security-Policy is unchanged.
+- **`agentflight diff BASE HEAD`** (new `agentflight` command): compares two run ids on a
+  server (`--endpoint`/`AGENTFLIGHT_ENDPOINT`, `--api-key`/`AGENTFLIGHT_API_KEY`) or two
+  saved runs offline, prints a summary or `--json`, and exits 0 same, 1 different, 3 not
+  comparable (1 with `--strict`), 2 on errors. `--no-payloads` skips text diffs.
+- **`Recording.diff(other, options=None)`**: `diff_runs(self.run, other.run, options)`.
 - Design for run diff and export/import: `docs/design/run-diff-export.md`.
 
 ### Changed

@@ -110,6 +110,12 @@ The server includes a read-only viewer at `/ui`:
   page, which is cheap next to loading the events themselves.) A sub-agent run links to
   the run that started it; a parent lists its sub-agent runs and marks the span each one
   started from (see [Sub-agent runs](#sub-agent-runs)).
+- **Compare:** `/ui/diff?base=…&head=…` shows two runs side by side: matched spans as a
+  tree with what changed in each, spans added or removed, run-level changes, and a panel
+  with a span pair's values and text diffs. Values that couldn't be compared (redacted or
+  truncated) are marked "not comparable". A replay or fork has a "Compare with source run"
+  link, and the run list has Base and Head columns to pick any two runs (see
+  [Comparing runs](#comparing-runs)).
 
 ![Run list with filters](https://raw.githubusercontent.com/shupandee/agentflight/main/docs/screenshots/run-list.png)
 
@@ -122,6 +128,8 @@ The server includes a read-only viewer at `/ui`:
 ![A sub-agent run whose parent was never recorded](https://raw.githubusercontent.com/shupandee/agentflight/main/docs/screenshots/sub-agent-missing-parent.png)
 
 ![A fork run, linked to its source run, with cached, overridden and live steps](https://raw.githubusercontent.com/shupandee/agentflight/main/docs/screenshots/fork-run.png)
+
+![Comparing a fork with its source run: the overridden tool result and what changed after it](https://raw.githubusercontent.com/shupandee/agentflight/main/docs/screenshots/diff-fork.png)
 
 The screenshots come from the browser smoke test against the example agents; regenerate
 them with `AGENTFLIGHT_SCREENSHOT_DIR=docs/screenshots pytest tests/test_viewer_browser.py`.
@@ -468,9 +476,9 @@ forked from:
 ```python
 import agentflight
 
-base = agentflight.Recording.fetch(source_run_id).run
-head = agentflight.Recording.fetch(fork_run_id).run
-result = agentflight.diff_runs(base, head)
+base = agentflight.Recording.fetch(source_run_id)
+head = agentflight.Recording.fetch(fork_run_id)
+result = base.diff(head)  # or agentflight.diff_runs(base.run, head.run)
 print(result.status)  # "same", "different" or "not_comparable"
 for pair in result.pairs:
     if pair.status != "same":
@@ -495,8 +503,36 @@ for pair in result.pairs:
   diff. Change these with `agentflight.DiffOptions`. The defaults come from
   [a benchmark on one machine](docs/benchmarks/diff-caps-2026-11-29.md).
 
-An HTTP endpoint, a viewer page and an `agentflight diff` command are planned
-([design](docs/design/run-diff-export.md)).
+The server compares stored runs too: `GET /v1/runs/{base}/diff/{head}` (read permission)
+returns the same document as `RunDiff.to_dict()`, and the viewer shows it at `/ui/diff`.
+From a shell:
+
+```bash
+agentflight diff BASE HEAD             # run ids on the server (AGENTFLIGHT_ENDPOINT, AGENTFLIGHT_API_KEY)
+agentflight diff base.json head.json   # runs saved with Recording.save, no server needed
+agentflight diff --json --strict BASE HEAD
+```
+
+It prints a summary (or the whole diff with `--json`) and exits 0 when the runs are the
+same, 1 when they differ, 3 when nothing differs but some values couldn't be compared, and
+2 on errors (a run that can't be loaded, a run over a diff limit, a busy server, a bad
+file). `--strict` turns 3 into 1, for CI checks that must not pass on redacted values.
+`--no-payloads` skips text diffs.
+
+The server has its own limits, checked before a run's payloads are loaded (`413` over
+them), and caps how many diffs run at once (`429` with `Retry-After` over that; nothing
+queues). A viewer page counts as one diff, and so does opening a span pair's panel.
+
+| Setting | Default | Limit |
+| --- | --- | --- |
+| `AGENTFLIGHT_MAX_DIFF_SPANS` | `10000` | Spans per run |
+| `AGENTFLIGHT_MAX_DIFF_CHARS` | `33554432` (32 Mi) | Characters of stored payload per run, counted over the stored JSON (keys and quotes included, so a little stricter than the library's `max_chars`) |
+| `AGENTFLIGHT_MAX_CONCURRENT_DIFFS` | `2` | Diffs running at once in one server process |
+
+The character default is half the library's: on one machine, two runs at 32 Mi added up to
+about 182 MiB to the server process per diff, and two at 64 Mi up to about 278 MiB
+([measurements](docs/benchmarks/diff-memory-2026-11-29.md),
+`scripts/bench_diff_memory.py`).
 
 ## Failure isolation
 
@@ -1004,6 +1040,7 @@ should ignore fields they don't know); a breaking change would mean `/v2`, serve
 | `GET` | `/v1/runs` | read | List runs, newest first, with token/cost/error totals. Paging: `limit` (1-500, default 50), `offset`. Filters (all must match): `status` (`running`, `ok`, `error`, `unknown`, `abandoned`), `name` (case-insensitive substring), `since_ns`/`until_ns` (run start, Unix ns), `has_errors`, `model`, `tool` (exact), `meta=key:value` (string metadata values, exact; up to 5), `parent_run_id` (the runs that run started), `has_parent` (`true`: only sub-agent runs, `false`: only top-level runs) |
 | `GET` | `/v1/runs/{run_id}` | read | One run with its events ordered by start time. Every event with payloads by default (what replay uses). `events_limit` (1-1000) and `events_offset` page the events; `payloads=false` leaves recorded payloads (messages, outputs, args, stack traces) out and lists them in each event's `omitted` |
 | `GET` | `/v1/runs/{run_id}/events/{span_id}` | read | One event with all of its payloads |
+| `GET` | `/v1/runs/{base_id}/diff/{head_id}` | read | [Compare two runs](#comparing-runs) (`RunDiff.to_dict()`). `payload_diffs=false` skips text diffs. `404` for an unknown or malformed id, `413` over `AGENTFLIGHT_MAX_DIFF_SPANS`/`AGENTFLIGHT_MAX_DIFF_CHARS`, `429` with `Retry-After` when `AGENTFLIGHT_MAX_CONCURRENT_DIFFS` diffs are running |
 | `DELETE` | `/v1/runs/{run_id}` | delete | Delete a run and all its events (`204`, or `404`) |
 | `GET` | `/health` | none | Liveness (process is up) |
 | `GET` | `/ready` | none | Readiness (database reachable and migrated); 503 otherwise |
@@ -1078,8 +1115,8 @@ docker compose down --volumes
 - **Server-side redaction** (0.3.0): a TOML policy the server applies to every span
   from `/v1/spans` and OTLP before storing it, with replay refusing redacted inputs.
   Deferred: a viewer badge and run-level count, a command to redact stored runs.
-- **Next:** run diff (the Python API is on this branch; the API, viewer and CLI come
-  next), then export/import. Deferred: a demo, overhead
+- **Next:** run diff (the Python API, the HTTP endpoint, the viewer page and the
+  `agentflight diff` command are on this branch), then export/import. Deferred: a demo, overhead
   on real (non-synthetic) agent runs, and a rate limit on failed keys.
 
 ## License
