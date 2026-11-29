@@ -12,7 +12,9 @@ from typing import Any
 from sqlalchemy import (
     ColumnElement,
     Select,
+    Text,
     case,
+    cast,
     delete,
     distinct,
     exists,
@@ -24,7 +26,7 @@ from sqlalchemy import (
 from sqlalchemy.orm import Session
 
 from agentflight import attributes as A
-from agentflight import redaction
+from agentflight import diff, redaction
 from agentflight.server.models import Event, Run
 from agentflight.server.schemas import EventOut, RunDetail, RunSummary, SpanEventIn, SpanIn
 
@@ -592,3 +594,176 @@ def cleanup_expired(session: Session, *, cutoff_ns: int, dry_run: bool = False) 
         session.execute(delete(Run).where(Run.id.in_(chunk)))
     session.commit()
     return len(ids)
+
+
+# --- run diff ---------------------------------------------------------------------------
+
+
+class DiffRunNotFound(LookupError):
+    """A run id in a diff request is malformed or not stored (always a 404)."""
+
+
+def valid_run_id(run_id: str) -> bool:
+    return bool(_RUN_ID.fullmatch(run_id))
+
+
+def valid_span_id(span_id: str) -> bool:
+    return bool(_SPAN_ID.fullmatch(span_id))
+
+
+def stored_chars(session: Session, run_id: str) -> int:
+    """Characters of stored payload of a run, summed in SQL without loading it: the JSON
+    text of every event's attributes and span events, plus status messages. An upper
+    bound of what ``agentflight.diff.stored_size`` counts once the run is loaded."""
+    total = session.scalar(
+        select(
+            func.coalesce(
+                func.sum(
+                    func.length(cast(Event.attributes, Text))
+                    + func.coalesce(func.length(cast(Event.span_events, Text)), 0)
+                    + func.coalesce(func.length(Event.status_message), 0)
+                ),
+                0,
+            )
+        ).where(Event.run_id == run_id)
+    )
+    return int(total or 0)
+
+
+def diff_stored_runs(
+    session: Session,
+    base_id: str,
+    head_id: str,
+    options: diff.DiffOptions,
+    abandoned_before_ns: int | None = None,
+) -> diff.RunDiff:
+    """Diff two stored runs. Both limits are checked before any payload is loaded: span
+    count from ``runs.event_count``, stored characters with one SQL sum per run (see
+    :func:`stored_chars`). A run diffed with itself is answered from its payload-free
+    span tree (:func:`agentflight.diff.same_run`), with only the span limit applied.
+
+    Raises :class:`DiffRunNotFound` for a malformed or unknown id and
+    :class:`agentflight.diff.DiffTooLarge` when a run is over a limit.
+    """
+    runs: dict[str, Run] = {}
+    for side, run_id in (("base", base_id), ("head", head_id)):
+        if not valid_run_id(run_id):
+            raise DiffRunNotFound(f"{side} run not found")
+        run = session.get(Run, run_id)
+        if run is None:
+            raise DiffRunNotFound(f"{side} run not found")
+        runs[side] = run
+    for side, run in runs.items():
+        if run.event_count > options.max_spans:
+            raise diff.DiffTooLarge(
+                f"{side} run has {run.event_count:,} spans; the server's diff limit is "
+                f"{options.max_spans:,} spans per run (AGENTFLIGHT_MAX_DIFF_SPANS)"
+            )
+    if base_id == head_id:
+        return diff.same_run(_span_tree_doc(session, runs["base"], abandoned_before_ns))
+    for side, run in runs.items():
+        chars = stored_chars(session, run.id)
+        if chars > options.max_chars:
+            raise diff.DiffTooLarge(
+                f"{side} run holds {chars:,} characters of stored JSON (attribute, span "
+                f"event and status message text as stored, keys and quotes included); the "
+                f"server's diff limit is {options.max_chars:,} characters per run "
+                "(AGENTFLIGHT_MAX_DIFF_CHARS)"
+            )
+    docs = []
+    for run in runs.values():
+        detail = get_run(session, run.id, abandoned_before_ns=abandoned_before_ns)
+        if detail is None:  # deleted in between
+            raise DiffRunNotFound("run not found")
+        docs.append(detail.model_dump())
+    return diff.diff_runs(docs[0], docs[1], options)
+
+
+def _span_tree_doc(session: Session, run: Run, abandoned_before_ns: int | None) -> dict[str, Any]:
+    """A run document with only what :func:`agentflight.diff.same_run` reads: the run's
+    status and ids, and each span's id, parent, kind, name and times (no attributes)."""
+    rows = session.execute(
+        select(
+            Event.span_id,
+            Event.parent_span_id,
+            Event.kind,
+            Event.name,
+            Event.start_time_ns,
+            Event.end_time_ns,
+        ).where(Event.run_id == run.id)
+    ).all()
+    return {
+        "id": run.id,
+        "status": shown_status(run, abandoned_before_ns),
+        "end_time_ns": run.end_time_ns,
+        "start_time_ns": run.start_time_ns,
+        "root_span_id": run.root_span_id,
+        "events": [
+            {
+                "span_id": r.span_id,
+                "parent_span_id": r.parent_span_id,
+                "kind": r.kind,
+                "name": r.name,
+                "start_time_ns": r.start_time_ns,
+                "end_time_ns": r.end_time_ns,
+            }
+            for r in rows
+        ],
+    }
+
+
+def diff_stored_pair(
+    session: Session,
+    base_id: str,
+    head_id: str,
+    base_span_id: str | None,
+    head_span_id: str | None,
+    options: diff.DiffOptions,
+) -> diff.Pair:
+    """Compare one span of each run (or report one span added or removed), loading only
+    those one or two events. Each span must belong to its run; otherwise, or for a
+    malformed id, :class:`DiffRunNotFound`. No whole-run match and no run limits: two
+    events are bounded by the ingest limits, and text diffs by ``options``."""
+    if not valid_run_id(base_id) or not valid_run_id(head_id):
+        raise DiffRunNotFound("run not found")
+    if base_span_id is None and head_span_id is None:
+        raise DiffRunNotFound("pair not found")
+    same_span = base_id == head_id and base_span_id == head_span_id
+    events: dict[str, dict[str, Any] | None] = {"base": None, "head": None}
+    starts: dict[str, int | None] = {"base": None, "head": None}
+    for side, run_id, span_id in (
+        ("base", base_id, base_span_id),
+        ("head", head_id, head_span_id),
+    ):
+        run = session.get(Run, run_id)
+        if run is None:
+            raise DiffRunNotFound(f"{side} run not found")
+        starts[side] = run.start_time_ns
+        if span_id is None:
+            continue
+        if not valid_span_id(span_id):
+            raise DiffRunNotFound(f"{side} span not found")
+        event = session.get(Event, (span_id, run_id))
+        if event is None:
+            raise DiffRunNotFound(f"{side} span not found in the {side} run")
+        events[side] = event_out(event).model_dump()
+    if same_span:  # a span with itself, as in diff.same_run: the same stored values
+        doc = events["base"]
+        assert doc is not None
+        return diff.Pair(
+            base_span_id,
+            head_span_id,
+            str(doc["kind"]),
+            str(doc["name"]),
+            "same",
+            "same_run",
+            duration_delta_ms=0.0 if doc.get("end_time_ns") else None,
+            start_offset_delta_ms=0.0,
+        )
+    return diff.diff_pair(
+        events["base"],
+        events["head"],
+        options,
+        base_run_start=starts["base"],
+        head_run_start=starts["head"],
+    )

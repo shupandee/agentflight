@@ -15,8 +15,8 @@ from fastapi.staticfiles import StaticFiles
 from jinja2 import Environment, FileSystemLoader, StrictUndefined
 from sqlalchemy.orm import Session
 
-from agentflight import __version__
-from agentflight.server import service
+from agentflight import __version__, diff
+from agentflight.server import diffing, service
 from agentflight.server.auth import permissions_for
 from agentflight.server.models import Run
 from agentflight.server.schemas import RunSummary
@@ -270,6 +270,129 @@ def event_panel(request: Request, db: DB, run_id: str, span_id: str) -> Response
         return _render(request, "not_found.html", status_code=404, what="event")
     template = "_event.html" if request.headers.get("hx-request") else "event.html"
     return _render(request, template, run_id=run_id, event=event.model_dump())
+
+
+def _diff_error(request: Request, exc: Exception, fragment: bool) -> Response | None:
+    """The page for an error a diff can raise, or None if it is not one of them."""
+    if isinstance(exc, service.DiffRunNotFound):
+        template = "_not_found.html" if fragment else "not_found.html"
+        return _render(request, template, status_code=404, what="run")
+    if isinstance(exc, diff.DiffTooLarge):
+        template = "_diff_error.html" if fragment else "diff_error.html"
+        return _render(
+            request, template, status_code=413, title="Too large to compare", message=str(exc)
+        )
+    if isinstance(exc, diffing.DiffBusy):
+        template = "_diff_error.html" if fragment else "diff_error.html"
+        response = _render(request, template, status_code=429, title="Busy", message=str(exc))
+        response.headers["Retry-After"] = str(diffing.RETRY_AFTER_SECONDS)
+        return response
+    if isinstance(exc, diffing.DiffFailed):
+        template = "_diff_error.html" if fragment else "diff_error.html"
+        return _render(request, template, status_code=503, title="Diff failed", message=str(exc))
+    return None
+
+
+def _diff(request: Request, db: Session, base: str, head: str, payload_diffs: bool) -> Any:
+    return diffing.diff_by_id(
+        db,
+        request.app.state.settings,
+        request.app.state.diff_gate,
+        base,
+        head,
+        payload_diffs=payload_diffs,
+        runner=request.app.state.diff_runner,
+    )
+
+
+def _run_names(db: Session, *run_ids: str) -> dict[str, str | None]:
+    out: dict[str, str | None] = {}
+    for run_id in run_ids:
+        run = db.get(Run, run_id)
+        out[run_id] = run.name if run else None
+    return out
+
+
+@router.get("/diff", response_class=HTMLResponse, dependencies=[Viewer])
+def diff_page(
+    request: Request,
+    db: DB,
+    base: str = "",
+    head: str = "",
+    show: str = "differences",
+) -> Response:
+    """Compare two runs. Without both ids: a form. Pair statuses and changed fields only;
+    values and text diffs load in the pair panel."""
+    base, head = base.strip().lower(), head.strip().lower()
+    if not base or not head:
+        return _render(request, "diff_form.html", base=base, head=head)
+    try:
+        result = _diff(request, db, base, head, payload_diffs=False)
+    except (
+        service.DiffRunNotFound,
+        diff.DiffTooLarge,
+        diffing.DiffBusy,
+        diffing.DiffFailed,
+    ) as exc:
+        response = _diff_error(request, exc, fragment=False)
+        assert response is not None
+        return response
+    show_all = show == "all"
+    pairs = [p for p in result.pairs if show_all or p.status != "same"]
+    return _render(
+        request,
+        "diff.html",
+        d=result,
+        status=result.status,
+        counts=result.counts(),
+        pairs=pairs,
+        show_all=show_all,
+        names=_run_names(db, base, head),
+        # shown on their own above: unfinished runs, and the same-run note
+        other_warnings=[
+            w
+            for w in result.warnings
+            if not w.startswith(("base run is still running", "head run is still running"))
+            and not w.startswith(("base run never finished", "head run never finished"))
+            and not w.startswith("base and head are the same run")
+        ],
+    )
+
+
+@router.get("/diff/pair", response_class=HTMLResponse, dependencies=[Viewer])
+def diff_pair_panel(
+    request: Request,
+    db: DB,
+    base: str = "",
+    head: str = "",
+    b: str = "",
+    h: str = "",
+) -> Response:
+    """One pair with its values and text diffs (htmx panel on the diff page). Loads only
+    the one or two spans named in the link, each checked against its run; no whole-run
+    diff and no diff slot."""
+    fragment = bool(request.headers.get("hx-request"))
+    try:
+        pair = service.diff_stored_pair(
+            db,
+            base.strip().lower(),
+            head.strip().lower(),
+            b or None,
+            h or None,
+            diffing.options(request.app.state.settings),
+        )
+    except service.DiffRunNotFound as exc:
+        what = "run" if str(exc).endswith("run not found") else "pair"
+        template = "_not_found.html" if fragment else "not_found.html"
+        return _render(request, template, status_code=404, what=what)
+    template = "_diff_pair.html" if fragment else "diff_pair.html"
+    return _render(
+        request,
+        template,
+        pair=pair,
+        base_id=base.strip().lower(),
+        head_id=head.strip().lower(),
+    )
 
 
 def install_viewer(app: FastAPI, settings: Settings) -> None:

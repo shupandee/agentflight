@@ -71,6 +71,12 @@ DEFAULT_MAX_ATTRIBUTE_CHARS = 262_144
 DEFAULT_MAX_ATTRIBUTES_PER_SPAN = 1024
 DEFAULT_MAX_EVENTS_PER_SPAN = 1024
 DEFAULT_SESSION_HOURS = 12.0
+# Run diff (GET /v1/runs/{a}/diff/{b}, /ui/diff). Spans per run as in the library; stored
+# characters per run lower than the library's 64 Mi, from the server memory measurement in
+# docs/benchmarks/diff-memory-2026-11-29.md; diffs running at once.
+DEFAULT_MAX_DIFF_SPANS = 10_000
+DEFAULT_MAX_DIFF_CHARS = 32 * 1024 * 1024
+DEFAULT_MAX_CONCURRENT_DIFFS = 2
 
 
 def _int(name: str, default: int) -> int:
@@ -117,6 +123,14 @@ class Settings:
     # A value whose redaction fails: "redact" stores the span with [REDACTION_FAILED] in
     # its place; "reject" doesn't store the span (reported as rejected).
     redaction_on_error: str = "redact"
+    # Run diff limits: per run, checked before a run is loaded, and diffs running at once
+    # (more get 429 with Retry-After)
+    max_diff_spans: int = DEFAULT_MAX_DIFF_SPANS
+    max_diff_chars: int = DEFAULT_MAX_DIFF_CHARS
+    max_concurrent_diffs: int = DEFAULT_MAX_CONCURRENT_DIFFS
+    # Run whole-run diffs in worker processes, off the server's GIL (False: on a server
+    # thread; in-memory SQLite always runs on a thread)
+    diff_processes: bool = True
 
     @property
     def api_keys(self) -> dict[str, frozenset[Permission]]:
@@ -159,6 +173,9 @@ class Settings:
             "AGENTFLIGHT_MAX_ATTRIBUTE_CHARS": self.max_attribute_chars,
             "AGENTFLIGHT_MAX_ATTRIBUTES_PER_SPAN": self.max_attributes_per_span,
             "AGENTFLIGHT_MAX_EVENTS_PER_SPAN": self.max_events_per_span,
+            "AGENTFLIGHT_MAX_DIFF_SPANS": self.max_diff_spans,
+            "AGENTFLIGHT_MAX_DIFF_CHARS": self.max_diff_chars,
+            "AGENTFLIGHT_MAX_CONCURRENT_DIFFS": self.max_concurrent_diffs,
         }
         for name, value in limits.items():
             if value <= 0:
@@ -211,4 +228,10 @@ class Settings:
             redaction_on_error=(
                 os.environ.get("AGENTFLIGHT_REDACTION_ON_ERROR", "redact").strip().lower()
             ),
+            max_diff_spans=_int("AGENTFLIGHT_MAX_DIFF_SPANS", DEFAULT_MAX_DIFF_SPANS),
+            max_diff_chars=_int("AGENTFLIGHT_MAX_DIFF_CHARS", DEFAULT_MAX_DIFF_CHARS),
+            max_concurrent_diffs=_int(
+                "AGENTFLIGHT_MAX_CONCURRENT_DIFFS", DEFAULT_MAX_CONCURRENT_DIFFS
+            ),
+            diff_processes=_bool("AGENTFLIGHT_DIFF_PROCESSES", True),
         )

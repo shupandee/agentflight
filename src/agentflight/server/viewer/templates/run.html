@@ -35,6 +35,7 @@
     {{ replay.mode or "replay" }} of <a href="/ui/runs/{{ replay.source_run }}">{{ replay.source_run }}</a>
     {% if replay.fork_step is not none %}· forked at step {{ replay.fork_step }}{% endif %}
     {% if replay.diverged_at is not none %}· went live at step {{ replay.diverged_at }}: {{ replay.divergence }}{% endif %}
+    · <a class="compare" href="/ui/diff?{{ {'base': replay.source_run, 'head': run.id} | qs }}">Compare with source run</a>
   </p>
   {% endif %}
   {% if run.metadata %}

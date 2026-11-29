@@ -32,7 +32,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import httpx
 from opentelemetry.trace import Span
@@ -43,6 +43,9 @@ from agentflight.steps import OUTPUT_KEY as _OUTPUT_KEY
 from agentflight.steps import STEP_KINDS as STEP_KINDS
 from agentflight.steps import Step as Step
 from agentflight.steps import steps as _steps
+
+if TYPE_CHECKING:
+    from agentflight.diff import DiffOptions, RunDiff
 
 logger = logging.getLogger("agentflight")
 
@@ -161,6 +164,14 @@ class Recording:
 
     def save(self, path: str | Path) -> None:
         Path(path).write_text(json.dumps(self.run, ensure_ascii=False), encoding="utf-8")
+
+    def diff(self, other: Recording, options: DiffOptions | None = None) -> RunDiff:
+        """Compare this run (base) with ``other`` (head), as ``agentflight diff`` does with
+        two saved runs. Raises :class:`agentflight.diff.DiffTooLarge` over a limit in
+        ``options`` (the library defaults when omitted)."""
+        from agentflight.diff import diff_runs
+
+        return diff_runs(self.run, other.run, options)
 
 
 def _canonical(value: Any) -> str:

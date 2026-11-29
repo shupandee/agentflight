@@ -2,14 +2,18 @@
 <ul class="error" role="alert">{% for e in form.errors %}<li>{{ e }}</li>{% endfor %}</ul>
 {% endif %}
 <p class="muted count">{{ total | number }} run{% if total != 1 %}s{% endif %}{% if total %}, showing {{ form.offset + 1 }}–{{ form.offset + runs | length }}{% endif %}</p>
+{% if form.compare_base %}
+<p class="compare-bar note" role="status">Comparing: base run <a class="id" href="/ui/runs/{{ form.compare_base }}">{{ form.compare_base }}</a>. Pick the head run with <strong>Compare as head</strong>; the base stays picked while you page or filter. <a href="/ui?{{ form.values_without_base | qs(offset=form.offset) }}">Clear</a></p>
+{% endif %}
 {% if runs %}
 <table class="runs">
   <thead>
-    <tr><th>Run</th><th>Status</th><th>Started</th><th class="num">Duration</th><th class="num">LLM calls</th><th class="num">Tool calls</th><th class="num">Errors</th><th class="num">Tokens in / out</th><th class="num">Cost</th></tr>
+    <tr><th class="pick">Compare</th><th>Run</th><th>Status</th><th>Started</th><th class="num">Duration</th><th class="num">LLM calls</th><th class="num">Tool calls</th><th class="num">Errors</th><th class="num">Tokens in / out</th><th class="num">Cost</th></tr>
   </thead>
   <tbody>
   {% for r in runs %}
     <tr{% if r.errors %} class="has-errors"{% endif %}>
+      <td class="pick">{% if not form.compare_base %}<a class="pick-base" href="/ui?{{ form.values | qs(base=r.id, offset=form.offset) }}">Use as base</a>{% elif form.compare_base == r.id %}<span class="muted">base</span>{% else %}<a class="pick-head" href="/ui/diff?{{ {'base': form.compare_base, 'head': r.id} | qs }}">Compare as head</a>{% endif %}</td>
       <td><a href="/ui/runs/{{ r.id }}">{{ r.name or "(unnamed)" }}</a><div class="id">{{ r.id }}</div>{% if r.parent_run_id %}<div class="muted lineage-{{ r.parent_source or 'explicit' }}">{% if r.parent_source == "inferred" %}started from run{% else %}sub-agent run of{% endif %} <a class="id" href="/ui/runs/{{ r.parent_run_id }}">{{ r.parent_run_id }}</a></div>{% endif %}{% if r.dropped_spans %}<div class="incomplete">incomplete recording: {{ r.dropped_spans | number }} span{% if r.dropped_spans != 1 %}s{% endif %} dropped</div>{% endif %}</td>
       <td><span class="status st-{{ r.status }}">{{ r.status }}</span></td>
       <td>{{ r.start_time_ns | utc }}</td>

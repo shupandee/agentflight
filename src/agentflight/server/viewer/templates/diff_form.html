@@ -1,0 +1,12 @@
+{% extends "base.html" %}
+{% block title %}Compare runs · AgentFlight{% endblock %}
+{% block main %}
+<p class="crumbs"><a href="/ui">Runs</a> / Compare</p>
+<h1>Compare two runs</h1>
+<form class="compare-form" method="get" action="/ui/diff">
+  <label>Base run <input name="base" value="{{ base }}" placeholder="run id (32 hex)" required></label>
+  <label>Head run <input name="head" value="{{ head }}" placeholder="run id (32 hex)" required></label>
+  <button type="submit">Compare</button>
+</form>
+<p class="muted">Base is the run you compare against; head is the run you're checking. On the run list, choose <strong>Use as base</strong> on one run and <strong>Compare as head</strong> on another (the base stays picked across pages), or paste ids here. This form only builds a link; nothing is saved.</p>
+{% endblock %}

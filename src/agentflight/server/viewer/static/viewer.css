@@ -109,3 +109,36 @@ p.incomplete { display: block; padding: 6px 10px; margin: 10px 0 0; }
 .children ul { margin: 4px 0 0; padding-left: 18px; }
 a.spawned { display: inline-block; margin-left: 8px; font-size: 12px; }
 .lineage .missing { color: #8a4b00; background: #fff4e5; border: 1px solid #ffd8a8; border-radius: 4px; padding: 0 6px; font-size: 12.5px; }
+/* run diff */
+.diff-status { display: inline-block; padding: 1px 10px; border-radius: 999px; font-size: 13px; font-weight: 600; vertical-align: middle; }
+.ds-same { background: #e6f6ec; color: #1e7b3c; }
+.ds-different { background: #fff4e5; color: #b54708; }
+.ds-not_comparable { background: #f2f4f7; color: #475467; }
+.diff-sides { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 6px 18px; margin: 8px 0; }
+.diff-sides dt { font-size: 12px; color: var(--muted); }
+.diff-sides dd { margin: 0; }
+.diff-counts { display: flex; flex-wrap: wrap; gap: 6px; }
+.pst { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 12px; font-weight: 600; background: #eef1f5; color: #475467; }
+.pst.pst-changed, code.pst-changed { background: #fff4e5; color: #b54708; }
+.pst.pst-added, code.pst-added { background: #e6f6ec; color: #1e7b3c; }
+.pst.pst-removed, code.pst-removed { background: #fdecec; color: var(--err); }
+.pst.pst-unknown, code.pst-unknown { background: #f2f4f7; color: #475467; }
+code.chg { padding: 0 4px; border-radius: 4px; font-size: 12px; }
+.diff-run { margin-top: 10px; }
+.diff-run td, .diff-run th { padding: 5px 10px; }
+.diff-run tr.info td { color: var(--muted); }
+.change { border-top: 1px solid var(--line); padding-top: 8px; margin-top: 8px; }
+.change h4 { margin: 0 0 4px; }
+.textdiff span { display: block; }
+.textdiff .dl-add { background: #e6f6ec; }
+.textdiff .dl-del { background: #fdecec; }
+.textdiff .dl-hunk { color: var(--accent); }
+.textdiff .dl-file { color: var(--muted); }
+.redaction { margin-right: 8px; }
+.compare-form { display: flex; flex-wrap: wrap; gap: 10px; align-items: end; margin: 10px 0; }
+.compare-form input { width: 300px; font-family: ui-monospace, monospace; }
+th.pick, td.pick { width: 120px; white-space: nowrap; }
+.compare-bar { margin: 8px 0; }
+a.compare { font-weight: 600; }
+.top nav a + a { margin-left: 12px; }
+.textdiff span { min-height: 1.4em; }

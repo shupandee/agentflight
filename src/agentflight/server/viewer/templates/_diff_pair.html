@@ -1,0 +1,43 @@
+<article class="event diff-pair">
+  <h3><span class="kind kind-{{ pair.kind }}">{{ pair.kind }}</span> {{ pair.name }} <span class="pst pst-{{ pair.status }}">{{ "not comparable" if pair.status == "unknown" else pair.status }}</span></h3>
+  <dl class="kv">
+    <dt>Base span</dt><dd class="mono">{% if pair.base_span_id %}<a href="/ui/runs/{{ base_id }}/events/{{ pair.base_span_id }}">{{ pair.base_span_id }}</a>{% else %}—{% endif %}</dd>
+    <dt>Head span</dt><dd class="mono">{% if pair.head_span_id %}<a href="/ui/runs/{{ head_id }}/events/{{ pair.head_span_id }}">{{ pair.head_span_id }}</a>{% else %}—{% endif %}</dd>
+    {% if pair.match %}<dt>Matched by</dt><dd>{{ pair.match | replace("_", " ") }}</dd>{% endif %}
+    {% if pair.replay_source %}<dt>Replay</dt><dd>{{ pair.replay_source }}</dd>{% endif %}
+    <dt>Duration Δ</dt><dd>{{ pair.duration_delta_ms | delta_ms }}</dd>
+    {% if pair.subtree_size > 1 %}<dt>Subtree</dt><dd>{{ pair.subtree_size | number }} spans</dd>{% endif %}
+  </dl>
+  {% if pair.status in ("added", "removed") %}
+  <p class="muted">Only in the {{ "head" if pair.status == "added" else "base" }} run.</p>
+  {% endif %}
+  {% for c in pair.changes %}
+  <section class="change pst-{{ c.status }}">
+    <h4><code>{{ c.field }}</code> <span class="pst pst-{{ c.status }}">{{ "not comparable" if c.status == "unknown" else c.status }}</span> <span class="muted">{{ c.reason }}</span></h4>
+    {% if c.redaction %}
+    <p class="note">Redacted when recorded, so neither value is shown or compared.
+      {% for side, info in c.redaction.items() %}<span class="redaction">{{ side }}: {% if info %}redacted{% if info.get("rules") %} by {{ info.get("rules") | join(", ") }}{% endif %}{% else %}not redacted{% endif %}</span> {% endfor %}
+    </p>
+    {% endif %}
+    {% if c.paths and c.paths != ["$"] %}
+    <p>Differs at {% for p in c.paths %}<code>{{ p }}</code>{% if not loop.last %}, {% endif %}{% endfor %}{% if c.paths_truncated %} and more{% endif %}</p>
+    {% endif %}
+    {% if c.text_diff %}
+    <pre class="textdiff">{% for line in c.text_diff %}<span class="{{ line | diff_line }}">{{ line }}</span>{% endfor %}</pre>
+    {% if c.text_diff_truncated %}<p class="muted">Text diff cut short.</p>{% endif %}
+    {% elif c.too_large_for_text_diff %}
+    <p class="muted">Too large for a line diff.</p>
+    {% endif %}
+    {% if not c.redaction and (c.base is not none or c.head is not none) %}
+    <details class="attr"><summary>Base value</summary><pre>{{ c.base | pretty }}</pre></details>
+    <details class="attr"><summary>Head value</summary><pre>{{ c.head | pretty }}</pre></details>
+    {% endif %}
+  </section>
+  {% endfor %}
+  {% if pair.usage %}
+  <h4>Usage <span class="muted">(informational)</span></h4>
+  <dl class="kv">
+    {% for field, v in pair.usage.items() %}<dt>{{ field }}</dt><dd>{{ v.get("base") }} → {{ v.get("head") }}{% if v.get("delta") is not none %} ({{ v.get("delta") }}){% endif %}</dd>{% endfor %}
+  </dl>
+  {% endif %}
+</article>

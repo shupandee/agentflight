@@ -1,0 +1,474 @@
+{
+  "machine": [
+    "- Machine: Linux 6.12.113+ (x86_64), Intel(R) Xeon(R) Processor, 8 CPUs, 15.6 GiB RAM",
+    "- Python: CPython 3.13.5",
+    "- Packages: agentflight 0.3.0, SQLAlchemy 2.1.9"
+  ],
+  "repeats": 3,
+  "rows": [
+    {
+      "backend": "SQLite",
+      "spans": 1001,
+      "stored_chars": 8285900,
+      "sql_chars": 8504986,
+      "samples": [
+        {
+          "ms": 237.758418,
+          "peak_add_mib": 35.8984375,
+          "status": "different",
+          "pairs": 1001,
+          "response_bytes": 2535838
+        },
+        {
+          "ms": 237.406391,
+          "peak_add_mib": 35.7734375,
+          "status": "different",
+          "pairs": 1001,
+          "response_bytes": 2535838
+        },
+        {
+          "ms": 235.72961,
+          "peak_add_mib": 35.83984375,
+          "status": "different",
+          "pairs": 1001,
+          "response_bytes": 2535838
+        }
+      ]
+    },
+    {
+      "backend": "SQLite",
+      "spans": 1001,
+      "stored_chars": 16674900,
+      "sql_chars": 16996986,
+      "samples": [
+        {
+          "ms": 328.244249,
+          "peak_add_mib": 59.84375,
+          "status": "different",
+          "pairs": 1001,
+          "response_bytes": 4341438
+        },
+        {
+          "ms": 329.012934,
+          "peak_add_mib": 59.80078125,
+          "status": "different",
+          "pairs": 1001,
+          "response_bytes": 4341438
+        },
+        {
+          "ms": 332.350856,
+          "peak_add_mib": 60.078125,
+          "status": "different",
+          "pairs": 1001,
+          "response_bytes": 4341438
+        }
+      ]
+    },
+    {
+      "backend": "SQLite",
+      "spans": 1001,
+      "stored_chars": 33451900,
+      "sql_chars": 33980986,
+      "samples": [
+        {
+          "ms": 513.937497,
+          "peak_add_mib": 108.12890625,
+          "status": "different",
+          "pairs": 1001,
+          "response_bytes": 7506237
+        },
+        {
+          "ms": 514.557385,
+          "peak_add_mib": 108.140625,
+          "status": "different",
+          "pairs": 1001,
+          "response_bytes": 7506237
+        },
+        {
+          "ms": 519.296158,
+          "peak_add_mib": 108.12890625,
+          "status": "different",
+          "pairs": 1001,
+          "response_bytes": 7506237
+        }
+      ]
+    },
+    {
+      "backend": "SQLite",
+      "spans": 1001,
+      "stored_chars": 67005900,
+      "sql_chars": 67949986,
+      "samples": [
+        {
+          "ms": 884.428953,
+          "peak_add_mib": 204.6171875,
+          "status": "different",
+          "pairs": 1001,
+          "response_bytes": 14074372
+        },
+        {
+          "ms": 876.716389,
+          "peak_add_mib": 204.73046875,
+          "status": "different",
+          "pairs": 1001,
+          "response_bytes": 14074372
+        },
+        {
+          "ms": 891.723844,
+          "peak_add_mib": 204.76171875,
+          "status": "different",
+          "pairs": 1001,
+          "response_bytes": 14074372
+        }
+      ]
+    },
+    {
+      "backend": "SQLite",
+      "spans": 10001,
+      "stored_chars": 988900,
+      "sql_chars": 2158986,
+      "samples": [
+        {
+          "ms": 2387.597279,
+          "peak_add_mib": 87.484375,
+          "status": "same",
+          "pairs": 10001,
+          "response_bytes": 2780533
+        },
+        {
+          "ms": 2363.942082,
+          "peak_add_mib": 87.50390625,
+          "status": "same",
+          "pairs": 10001,
+          "response_bytes": 2780533
+        },
+        {
+          "ms": 2389.982319,
+          "peak_add_mib": 87.48828125,
+          "status": "same",
+          "pairs": 10001,
+          "response_bytes": 2780533
+        }
+      ]
+    },
+    {
+      "backend": "SQLite",
+      "spans": 10001,
+      "stored_chars": 15758900,
+      "sql_chars": 17118986,
+      "samples": [
+        {
+          "ms": 2650.176988,
+          "peak_add_mib": 132.5546875,
+          "status": "different",
+          "pairs": 10001,
+          "response_bytes": 6869592
+        },
+        {
+          "ms": 2615.313292,
+          "peak_add_mib": 132.453125,
+          "status": "different",
+          "pairs": 10001,
+          "response_bytes": 6869592
+        },
+        {
+          "ms": 2640.649626,
+          "peak_add_mib": 132.37890625,
+          "status": "different",
+          "pairs": 10001,
+          "response_bytes": 6869592
+        }
+      ]
+    },
+    {
+      "backend": "SQLite",
+      "spans": 10001,
+      "stored_chars": 32538900,
+      "sql_chars": 34098986,
+      "samples": [
+        {
+          "ms": 2844.950597,
+          "peak_add_mib": 180.8828125,
+          "status": "different",
+          "pairs": 10001,
+          "response_bytes": 10256970
+        },
+        {
+          "ms": 2856.752187,
+          "peak_add_mib": 180.8046875,
+          "status": "different",
+          "pairs": 10001,
+          "response_bytes": 10256970
+        },
+        {
+          "ms": 2936.98429,
+          "peak_add_mib": 180.796875,
+          "status": "different",
+          "pairs": 10001,
+          "response_bytes": 10256970
+        }
+      ]
+    },
+    {
+      "backend": "SQLite",
+      "spans": 10001,
+      "stored_chars": 66088900,
+      "sql_chars": 68068986,
+      "samples": [
+        {
+          "ms": 3221.605736,
+          "peak_add_mib": 276.9296875,
+          "status": "different",
+          "pairs": 10001,
+          "response_bytes": 17019980
+        },
+        {
+          "ms": 3199.606146,
+          "peak_add_mib": 276.84375,
+          "status": "different",
+          "pairs": 10001,
+          "response_bytes": 17019980
+        },
+        {
+          "ms": 3261.895016,
+          "peak_add_mib": 276.9296875,
+          "status": "different",
+          "pairs": 10001,
+          "response_bytes": 17019980
+        }
+      ]
+    },
+    {
+      "backend": "Postgres",
+      "spans": 1001,
+      "stored_chars": 8285900,
+      "sql_chars": 8504986,
+      "samples": [
+        {
+          "ms": 340.080459,
+          "peak_add_mib": 33.48046875,
+          "status": "different",
+          "pairs": 1001,
+          "response_bytes": 2535838
+        },
+        {
+          "ms": 306.490718,
+          "peak_add_mib": 33.5546875,
+          "status": "different",
+          "pairs": 1001,
+          "response_bytes": 2535838
+        },
+        {
+          "ms": 305.551576,
+          "peak_add_mib": 33.48046875,
+          "status": "different",
+          "pairs": 1001,
+          "response_bytes": 2535838
+        }
+      ]
+    },
+    {
+      "backend": "Postgres",
+      "spans": 1001,
+      "stored_chars": 16674900,
+      "sql_chars": 16996986,
+      "samples": [
+        {
+          "ms": 464.729642,
+          "peak_add_mib": 57.8515625,
+          "status": "different",
+          "pairs": 1001,
+          "response_bytes": 4341438
+        },
+        {
+          "ms": 501.06426,
+          "peak_add_mib": 57.88671875,
+          "status": "different",
+          "pairs": 1001,
+          "response_bytes": 4341438
+        },
+        {
+          "ms": 467.713861,
+          "peak_add_mib": 57.84765625,
+          "status": "different",
+          "pairs": 1001,
+          "response_bytes": 4341438
+        }
+      ]
+    },
+    {
+      "backend": "Postgres",
+      "spans": 1001,
+      "stored_chars": 33451900,
+      "sql_chars": 33980986,
+      "samples": [
+        {
+          "ms": 829.384982,
+          "peak_add_mib": 105.8203125,
+          "status": "different",
+          "pairs": 1001,
+          "response_bytes": 7506237
+        },
+        {
+          "ms": 818.0947,
+          "peak_add_mib": 105.9296875,
+          "status": "different",
+          "pairs": 1001,
+          "response_bytes": 7506237
+        },
+        {
+          "ms": 831.438142,
+          "peak_add_mib": 106.0859375,
+          "status": "different",
+          "pairs": 1001,
+          "response_bytes": 7506237
+        }
+      ]
+    },
+    {
+      "backend": "Postgres",
+      "spans": 1001,
+      "stored_chars": 67005900,
+      "sql_chars": 67949986,
+      "samples": [
+        {
+          "ms": 1488.126975,
+          "peak_add_mib": 202.50390625,
+          "status": "different",
+          "pairs": 1001,
+          "response_bytes": 14074372
+        },
+        {
+          "ms": 1482.698423,
+          "peak_add_mib": 202.44921875,
+          "status": "different",
+          "pairs": 1001,
+          "response_bytes": 14074372
+        },
+        {
+          "ms": 1492.866092,
+          "peak_add_mib": 202.5,
+          "status": "different",
+          "pairs": 1001,
+          "response_bytes": 14074372
+        }
+      ]
+    },
+    {
+      "backend": "Postgres",
+      "spans": 10001,
+      "stored_chars": 988900,
+      "sql_chars": 2158986,
+      "samples": [
+        {
+          "ms": 2580.767739,
+          "peak_add_mib": 91.640625,
+          "status": "same",
+          "pairs": 10001,
+          "response_bytes": 2780533
+        },
+        {
+          "ms": 2591.462599,
+          "peak_add_mib": 91.703125,
+          "status": "same",
+          "pairs": 10001,
+          "response_bytes": 2780533
+        },
+        {
+          "ms": 2557.202459,
+          "peak_add_mib": 91.46484375,
+          "status": "same",
+          "pairs": 10001,
+          "response_bytes": 2780533
+        }
+      ]
+    },
+    {
+      "backend": "Postgres",
+      "spans": 10001,
+      "stored_chars": 15758900,
+      "sql_chars": 17118986,
+      "samples": [
+        {
+          "ms": 3001.212019,
+          "peak_add_mib": 133.87890625,
+          "status": "different",
+          "pairs": 10001,
+          "response_bytes": 6869592
+        },
+        {
+          "ms": 2927.877812,
+          "peak_add_mib": 133.3359375,
+          "status": "different",
+          "pairs": 10001,
+          "response_bytes": 6869592
+        },
+        {
+          "ms": 2991.909532,
+          "peak_add_mib": 133.99609375,
+          "status": "different",
+          "pairs": 10001,
+          "response_bytes": 6869592
+        }
+      ]
+    },
+    {
+      "backend": "Postgres",
+      "spans": 10001,
+      "stored_chars": 32538900,
+      "sql_chars": 34098986,
+      "samples": [
+        {
+          "ms": 3216.852415,
+          "peak_add_mib": 182.21875,
+          "status": "different",
+          "pairs": 10001,
+          "response_bytes": 10256970
+        },
+        {
+          "ms": 3207.420119,
+          "peak_add_mib": 182.26953125,
+          "status": "different",
+          "pairs": 10001,
+          "response_bytes": 10256970
+        },
+        {
+          "ms": 3293.157477,
+          "peak_add_mib": 182.19921875,
+          "status": "different",
+          "pairs": 10001,
+          "response_bytes": 10256970
+        }
+      ]
+    },
+    {
+      "backend": "Postgres",
+      "spans": 10001,
+      "stored_chars": 66088900,
+      "sql_chars": 68068986,
+      "samples": [
+        {
+          "ms": 3844.028801,
+          "peak_add_mib": 278.44921875,
+          "status": "different",
+          "pairs": 10001,
+          "response_bytes": 17019980
+        },
+        {
+          "ms": 3902.18387,
+          "peak_add_mib": 278.07421875,
+          "status": "different",
+          "pairs": 10001,
+          "response_bytes": 17019980
+        },
+        {
+          "ms": 3829.003894,
+          "peak_add_mib": 278.39453125,
+          "status": "different",
+          "pairs": 10001,
+          "response_bytes": 17019980
+        }
+      ]
+    }
+  ]
+}

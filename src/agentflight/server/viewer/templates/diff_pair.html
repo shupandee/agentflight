@@ -1,0 +1,6 @@
+{% extends "base.html" %}
+{% block title %}{{ pair.name }} · Compare · AgentFlight{% endblock %}
+{% block main %}
+<p class="crumbs"><a href="/ui">Runs</a> / <a href="/ui/diff?{{ {'base': base_id, 'head': head_id} | qs }}">Compare</a></p>
+{% include "_diff_pair.html" %}
+{% endblock %}

@@ -3,8 +3,9 @@
     pip install playwright && playwright install chromium
     AGENTFLIGHT_SCREENSHOT_DIR=shots pytest tests/test_viewer_browser.py
 
-Checks that sign-in, the run list, htmx filtering, the run timeline and the event panel
-work in a real browser under the viewer's Content-Security-Policy, with no CSP violations.
+Checks that sign-in, the run list, htmx filtering, the run timeline, the event panel and
+the run diff page with its pair panel work in a real browser under the viewer's
+Content-Security-Policy, with no CSP violations.
 """
 
 from __future__ import annotations
@@ -137,7 +138,7 @@ def test_viewer_in_a_real_browser(server: str, browser: object) -> None:
     page.select_option("select[name=has_errors]", "")
     sync_api.expect(rows).to_have_count(total)
 
-    page.locator("table.runs tbody tr.has-errors a").first.click()
+    page.locator("table.runs tbody tr.has-errors a[href^='/ui/runs/']").first.click()
     page.wait_for_selector("table.events")
     assert page.locator("tr.err").count() >= 1
     page.locator("tr.k-tool.err button.link").first.click()
@@ -322,6 +323,130 @@ def test_sub_agent_runs_in_a_real_browser(server: str, browser: object) -> None:
         page.screenshot(path=f"{shots}/sub-agent-missing-parent.png", full_page=True)
 
     assert problems == []
+    context.close()
+
+
+XSS = '<script>alert("x")</script><img src=x onerror=alert(1)>'
+
+
+def _spans(run_id: str, result: str) -> list[dict[str, object]]:
+    root, tool = "1" * 16, "2" * 16
+    return [
+        {
+            "trace_id": run_id,
+            "span_id": root,
+            "name": f"run:{XSS}",
+            "start_time_ns": time.time_ns(),
+            "end_time_ns": time.time_ns() + 9_000_000,
+            "status": "ok",
+            "attributes": {"agentflight.kind": "run", "agentflight.run.name": XSS},
+        },
+        {
+            "trace_id": run_id,
+            "span_id": tool,
+            "parent_span_id": root,
+            "name": "tool:search",
+            "start_time_ns": time.time_ns() + 1_000,
+            "end_time_ns": time.time_ns() + 2_000,
+            "status": "ok",
+            "attributes": {
+                "agentflight.kind": "tool",
+                "agentflight.tool.name": "search",
+                "agentflight.tool.args": "{}",
+                "agentflight.tool.result": result,
+            },
+        },
+    ]
+
+
+def test_run_diff_in_a_real_browser(server: str, browser: object) -> None:
+    """Compare link, run-list compare form, diff page and pair panel, with recorded HTML
+    and script shown as text, the CSP header unchanged and no CSP violations."""
+    import secrets
+
+    from agentflight.server.viewer.routes import CONTENT_SECURITY_POLICY
+
+    full = {"Authorization": f"Bearer {FULL_KEY}"}
+    auth = {"Authorization": f"Bearer {READ_KEY}"}
+    base_id, head_id = secrets.token_hex(16), secrets.token_hex(16)
+    for run_id, result in ((base_id, f"before\n{XSS}"), (head_id, f"after\n{XSS}\n{XSS}")):
+        resp = httpx.post(
+            f"{server}/v1/spans", json={"spans": _spans(run_id, result)}, headers=full
+        )
+        assert resp.status_code == 202
+
+    shots = os.environ.get("AGENTFLIGHT_SCREENSHOT_DIR")
+    context = browser.new_context(viewport={"width": 1440, "height": 900})  # type: ignore[attr-defined]
+    page = context.new_page()
+    problems: list[str] = []
+    page.on(
+        "console",
+        lambda m: (
+            problems.append(m.text)
+            if m.type == "error" or "Content Security Policy" in m.text
+            else None
+        ),
+    )
+    page.on("pageerror", lambda e: problems.append(str(e)))
+    page.on("dialog", lambda d: (problems.append(f"dialog: {d.message}"), d.dismiss()))
+    page.goto(f"{server}/ui/login")
+    page.fill("#key", READ_KEY)
+    page.click("button[type=submit]")
+    page.wait_for_url(f"{server}/ui")
+
+    # The fork run links to a diff against its source run.
+    fork_id = next(
+        r["id"]
+        for r in httpx.get(f"{server}/v1/runs", headers=auth).json()["runs"]
+        if httpx.get(f"{server}/v1/runs/{r['id']}/events/{r['root_span_id']}", headers=auth)
+        .json()["attributes"]
+        .get("agentflight.replay.mode")
+        == "fork"
+    )
+    page.goto(f"{server}/ui/runs/{fork_id}")
+    page.click("text=Compare with source run")
+    page.wait_for_selector("table.diff-pairs")
+    assert f"head={fork_id}" in page.url
+    assert "different" in page.inner_text("span.diff-status")
+    page.locator("table.diff-pairs tr.pst-changed button.link").first.click()
+    page.wait_for_selector("#detail article.diff-pair")
+    assert "changed" in page.inner_text("#detail")
+    if shots:
+        page.screenshot(path=f"{shots}/diff-fork.png", full_page=True)
+
+    # Pick a base on the run list, then a head (the base is kept in the URL).
+    page.goto(f"{server}/ui")
+    page.locator(f"a.pick-base[href='/ui?base={base_id}']").click()
+    page.wait_for_selector("p.compare-bar")
+    assert f"base={base_id}" in page.url
+    page.locator(f"a.pick-head[href*='head={head_id}']").click()
+    page.wait_for_selector("table.diff-pairs")
+    assert f"base={base_id}" in page.url and f"head={head_id}" in page.url
+
+    # Recorded HTML and script are text, never markup, on the page and in the panel.
+    response = page.goto(f"{server}/ui/diff?base={base_id}&head={head_id}")
+    assert response is not None
+    assert response.headers["content-security-policy"] == CONTENT_SECURITY_POLICY
+    assert XSS in page.inner_text("dl.diff-sides")
+    with page.expect_response(lambda r: "/ui/diff/pair" in r.url) as panel_info:
+        page.locator("table.diff-pairs tr.pst-changed button.link").first.click()
+    panel = panel_info.value
+    assert panel.status == 200
+    assert panel.headers["content-security-policy"] == CONTENT_SECURITY_POLICY
+    page.wait_for_selector("#detail pre.textdiff")
+    assert XSS in page.inner_text("#detail pre.textdiff")
+    assert page.locator("main script, main img, #detail script, #detail img").count() == 0
+    sync_api.expect(page.locator("#detail .dl-add").first).to_be_visible()
+    if shots:
+        page.screenshot(path=f"{shots}/diff-escaped.png", full_page=True)
+
+    assert problems == []
+    # Unknown and malformed ids are 404 pages (the browser logs the 404s themselves).
+    for query in (f"base={base_id}&head={'0' * 32}", f"base=<b>&head={head_id}"):
+        resp = page.goto(f"{server}/ui/diff?{query}")
+        assert resp is not None and resp.status == 404
+        assert "doesn't exist" in page.inner_text("main")
+    assert [p for p in problems if "404 (Not Found)" not in p] == []
     context.close()
 
 

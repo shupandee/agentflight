@@ -30,6 +30,7 @@
   <label>Metadata <input name="meta" value="{{ form.values.meta }}" placeholder="key:value"></label>
   <label>Started after (UTC) <input type="datetime-local" name="since" value="{{ form.values.since }}" step="1"></label>
   <label>Started before (UTC) <input type="datetime-local" name="until" value="{{ form.values.until }}" step="1"></label>
+  {% if form.compare_base %}<input type="hidden" name="base" value="{{ form.compare_base }}">{% endif %}
   <button type="submit">Filter</button>
   <a class="reset" href="/ui">Reset</a>
 </form>
