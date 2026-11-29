@@ -1396,4 +1396,7 @@ docker compose down --volumes
 
 ## License
 
-MIT
+Copyright 2026 Deepanshu Gautam
+
+Licensed under the Apache License, Version 2.0 (the "License"); see [LICENSE](LICENSE)
+for the full text, or <https://www.apache.org/licenses/LICENSE-2.0>.
