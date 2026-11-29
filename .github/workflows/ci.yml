@@ -27,12 +27,8 @@ jobs:
           python-version: "3.12"
       - run: pip install build twine
       - run: python -m build
-      - run: twine check --strict dist/*
-      - name: Smoke-test the wheel in a clean venv
-        run: |
-          python -m venv /tmp/smoke
-          /tmp/smoke/bin/pip install "$(ls dist/*.whl)[server]"
-          cd /tmp && /tmp/smoke/bin/python "$GITHUB_WORKSPACE/scripts/smoke_installed.py"
+      - name: Release smoke test of the built artifacts (the same as release.yml)
+        run: python scripts/smoke_release.py dist/
 
   test:
     runs-on: ubuntu-latest

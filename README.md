@@ -366,7 +366,8 @@ default batch processor sends at most 512 spans per request, so keep payloads we
   to AgentFlight never closes, and shows as `abandoned` after the stale threshold. A trace
   with several parentless spans takes its name and status from the last one received.
 - A span whose name, or one of whose span event names, is over 255 characters is
-  rejected (counted in `partial_success`), as `POST /v1/spans` rejects it with `422`.
+  rejected (counted in `partial_success`); `POST /v1/spans` rejects the whole request with
+  `422`, as for any request that doesn't match its schema.
 - The pre-1.0 `instrumentationLibrarySpans` field is ignored; send `scopeSpans`.
 
 ## Replay and fork
@@ -670,7 +671,9 @@ last one left behind. Run spans are sent before the spool is replayed.
   (`max_export_attempts`), is split on 413 like any batch, and stops at the first other
   failure; what isn't sent stays on disk for the next export. A file that was partly sent
   keeps only the spans still unsent, in its place in line. Spans the server rejects for
-  good (a single span over its body cap, other 4xx) are not spooled. The server upserts by
+  good (a single span over its body cap, `422` and other 4xx) are dropped, not retried
+  and not spooled; so is a span that can't be encoded as JSON (a lone UTF-16 surrogate,
+  or NaN/Infinity), dropped alone before the batch is sent. The server upserts by
   span id, so a span that is sent twice (the server stored it, but the response was lost)
   is harmless.
 - **Bounded.** At most `spool_max_bytes` (`AGENTFLIGHT_SPOOL_MAX_BYTES`, default 64 MiB)
@@ -1060,8 +1063,11 @@ these bounds. With
 With `batch=False` every span is exported on its own as it ends, so there is nothing to
 split and a span end blocks for at most one `timeout`.
 
-Attribute values that can't be stored or read back are refused with `422` (the whole
-`POST /v1/spans` batch; one span at a time on `POST /v1/traces` and in an import): a lone
+Spans with attribute values that can't be stored or read back are refused one span at a
+time. `POST /v1/spans` stores the rest of the batch and answers `202`, with the refused
+spans counted in `rejected` and named in `error_message` (index, span id, attribute key;
+never a value); the SDK logs them once and neither retries nor spools them. `POST
+/v1/traces` counts them in `partial_success`, and an import refuses the run. The values: a lone
 UTF-16 surrogate (`"\ud800"` with no pair, which isn't valid Unicode) in an attribute or
 span event attribute key or value, or a structured value nested more than 100 levels deep
 (`[]` is one level). OTLP bodies can't carry a lone surrogate at all (protobuf strings are
@@ -1099,8 +1105,11 @@ payloads stored on them.
 (`*.afb.jsonl`, or gzipped `*.afb.jsonl.gz`), one JSON object per line.
 [Import](#import) reads it into another server, including SQLite to Postgres and back.
 
-> **The bundle format is unstable until 0.4.0.** `schema_version` 1 may still change
-> before that release; don't keep bundles you will need to import with 0.4.0.
+> **The bundle format (`schema_version: 1`) is stable from 0.4.0.** Bundles written by
+> 0.4.0 are read by every later 0.x release; any change to the format comes with a new
+> `schema_version`, and version 1 keeps being read. Real v1 bundles are committed as test
+> fixtures (`tests/fixtures/bundle-v1.jsonl` and `.jsonl.gz`), and a test checks that they
+> import with the same `content_sha256` values on SQLite and Postgres.
 
 ```bash
 agentflight-server export RUN_ID -o run.afb.jsonl              # one run (or several ids)
@@ -1418,9 +1427,10 @@ docker compose down --volumes
 - **Server-side redaction** (0.3.0): a TOML policy the server applies to every span
   from `/v1/spans` and OTLP before storing it, with replay refusing redacted inputs.
   Deferred: a viewer badge and run-level count, a command to redact stored runs.
-- **Next:** run diff (the Python API, the HTTP endpoint, the viewer page and the
-  `agentflight diff` command), export and import (`agentflight-server export|import`,
-  the HTTP endpoints), for 0.4.0. Next after it: shape-validate `agentflight.replay.*`
+- **0.4.0** (released): run diff (the Python API, the HTTP endpoint, the viewer page and
+  the `agentflight diff` command), export and import (`agentflight-server export|import`,
+  the HTTP endpoints) with a stable bundle format (`schema_version: 1`); Apache-2.0.
+- **Next:** shape-validate `agentflight.replay.*`
   attributes at ingest (ids and bounded values only), so they can't carry free text past
   redaction. Deferred: a client-side `agentflight export|import --endpoint`, a demo,
   overhead

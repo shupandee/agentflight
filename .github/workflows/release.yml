@@ -22,6 +22,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    outputs:
+      sums: ${{ steps.hashes.outputs.sums }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -33,17 +35,24 @@ jobs:
           version=$(python -c "import re, pathlib; print(re.search(r'__version__ = \"([^\"]+)\"', pathlib.Path('src/agentflight/__init__.py').read_text())[1])")
           test "$GITHUB_REF_NAME" = "v$version" || { echo "tag $GITHUB_REF_NAME != v$version"; exit 1; }
       - run: python -m build
-      - run: twine check --strict dist/*
-      - name: Smoke-test the wheel in a clean venv
+      # twine check --strict, LICENSE and License-Expression in both artifacts, then the
+      # built wheel in a fresh venv: the end-to-end test and scripts/smoke_installed.py.
+      - name: Release smoke test of the built artifacts
+        run: python scripts/smoke_release.py dist/
+      - name: Record the tested artifacts' hashes
+        id: hashes
         run: |
-          python -m venv /tmp/smoke
-          /tmp/smoke/bin/pip install "$(ls dist/*.whl)[server]"
-          cd /tmp && /tmp/smoke/bin/python "$GITHUB_WORKSPACE/scripts/smoke_installed.py"
+          cd dist && sha256sum * | tee ../SHA256SUMS
+          { echo "sums<<EOF"; cat ../SHA256SUMS; echo EOF; } >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
         with:
           name: dist
           path: dist/
+          if-no-files-found: error
 
+  # Uploads the artifacts the build job tested, never a rebuild. The pypi environment
+  # (named in the PyPI Trusted Publisher) has a required reviewer: this job waits for an
+  # approval in the Actions UI before it starts.
   publish:
     needs: build
     runs-on: ubuntu-latest
@@ -57,4 +66,11 @@ jobs:
         with:
           name: dist
           path: dist/
+      - name: The artifacts are the ones the build job tested
+        env:
+          SUMS: ${{ needs.build.outputs.sums }}
+        run: |
+          test -n "$SUMS"
+          cd dist && printf '%s\n' "$SUMS" | sha256sum --check --strict
+          test "$(ls | wc -l)" -eq "$(printf '%s\n' "$SUMS" | wc -l)"
       - uses: pypa/gh-action-pypi-publish@release/v1

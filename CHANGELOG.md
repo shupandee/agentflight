@@ -4,219 +4,217 @@ All notable changes to AgentFlight. The HTTP API is versioned by its `/v1` prefi
 "HTTP API versioning" under 0.1.0); every change that can break a client is listed under
 **Behaviour changes**.
 
-## Unreleased
+## 0.4.0 (2026-11-29)
 
-### Added
+**License: AgentFlight 0.4.0 is the first release published under the Apache License,
+Version 2.0 (SPDX `Apache-2.0`).** Releases up to and including 0.3.0 were published
+under MIT and stay available under MIT. The relicensing commit landed on `main` after
+0.3.0 (PR #21), so it applies from 0.4.0 onward. `LICENSE` holds the full Apache 2.0 text,
+and the package metadata declares `license = "Apache-2.0"`.
 
-- **Run diff (Python API):** `agentflight.diff_runs(base, head)` compares two run documents
-  (`GET /v1/runs/{id}` responses, or `Recording.run` from a saved recording) and returns a
-  `RunDiff`. It reports which spans match, what changed in each pair (status, errors,
-  model, inputs, outputs, other attributes, span events, with JSON paths and a capped
-  text diff), spans added or removed, and run-level deltas. Timing and usage (tokens,
-  cost) are reported but never count as a difference by themselves.
-  - A replay or fork is paired with its source run by step index (from
-    `agentflight.replay.step`).
-  - Other spans are matched through the span tree in three passes: the same name and
-    identical input first, then the same name in order, then the same kind.
-  - Redacted values are never reported as equal. They come out `unknown`, and only the
-    redaction metadata (rule names and counts) is compared. When a value is redacted on
-    one side only, neither value is shown. The same applies to
-    truncated values whose stored prefixes agree. `RunDiff.status` is `same`,
-    `different` or `not_comparable`, and `RunDiff.exit_code(strict=...)` gives the exit
-    code a CLI will use.
-  - Limits, checked before any work: `DiffOptions(max_spans=10_000,
-    max_chars=64 * 1024 * 1024, max_difflib_chars=200_000,
-    max_difflib_total_chars=2_000_000)`, all in characters. Going over the span or
-    character limit raises `DiffTooLarge`. `max_diff_lines=200` and `max_paths=50` are
-    presentation picks (not benchmarked) and are adjustable too. The defaults come from a one-machine benchmark,
-    `scripts/bench_diff.py`; results are in `docs/benchmarks/diff-caps-2026-11-29.md`.
-- **Run diff on the server:** `GET /v1/runs/{base_id}/diff/{head_id}` (read permission)
-  returns `RunDiff.to_dict()` for two stored runs; `payload_diffs=false` skips text diffs.
-  An unknown or malformed run id is `404`. Limits are checked before any payload is
-  loaded, from the run's span count and one SQL sum of its stored JSON text: `413` over
-  `AGENTFLIGHT_MAX_DIFF_SPANS` (default 10,000) or `AGENTFLIGHT_MAX_DIFF_CHARS` (default
-  32 Mi, half the library's `max_chars`, chosen from a one-machine memory measurement in
-  `docs/benchmarks/diff-memory-2026-11-29.md`, `scripts/bench_diff_memory.py`). At most
-  `AGENTFLIGHT_MAX_CONCURRENT_DIFFS` (default 2) diffs run at once per server process
-  (so `N` workers allow `N × 2` diffs and `N ×` the memory); more get `429` with
-  `Retry-After: 2` straight away. The `413` message gives the run's measured size, the
-  limit, and that the count is characters of stored JSON, keys and quotes included.
-  Diffs run in worker processes, one per slot (`AGENTFLIGHT_DIFF_PROCESSES=false` for a
-  thread), so they don't stall span ingest (one-machine numbers in
-  `docs/benchmarks/diff-ingest-2026-11-29.md`, `scripts/bench_diff_ingest.py`); a worker
-  that dies is a `503`. A diff of an unfinished run reports `unfinished` and a warning. A
-  run diffed with itself is answered from its span ids, without loading payloads.
-- **Viewer: compare runs.** `/ui/diff?base=…&head=…` shows matched spans as a tree with
-  what changed, added and removed spans, run-level changes, and a panel with a pair's
-  values and text diffs (loaded on demand). Values redacted or truncated on either side
-  are shown as "not comparable", and a value redacted on one side is shown on neither.
-  Replays and forks link to a diff with their source run ("Compare with source run").
-  On the run list, "Use as base" picks a run (kept in the URL across paging and filters)
-  and "Compare as head" opens the diff. Without both ids the page is a GET form that only
-  builds a link; an unknown or malformed id is a 404 page. A span pair's panel loads only
-  its two spans (404 if a span isn't in its run) and doesn't take a diff slot. Unfinished
-  runs get a banner. Everything recorded is escaped, and the
-  Content-Security-Policy is unchanged.
-- **`agentflight diff BASE HEAD`** (new `agentflight` command): compares two run ids on a
-  server (`--endpoint`/`AGENTFLIGHT_ENDPOINT`, `--api-key`/`AGENTFLIGHT_API_KEY`) or two
-  saved runs offline, prints a summary or `--json`, and exits 0 same, 1 different, 3 not
-  comparable (1 with `--strict`), 2 on errors (`413` and `429` included). `--no-payloads`
-  skips text diffs. A `429` is retried `--retries` times (default 3) honouring
-  `Retry-After`; `--local` diffs the fetched runs on this machine; a `404` for the
-  endpoint itself is reported as an old server, not a missing run.
-- **`Recording.diff(other, options=None)`**: `diff_runs(self.run, other.run, options)`.
-- **Run export** (the bundle format is **unstable until 0.4.0**):
-  `agentflight-server export [RUN_ID ...] [filters] [-o FILE]` (directly on the
-  database, like `cleanup`) and `GET /v1/runs/{id}/export` and `GET /v1/export` (read
-  permission) write stored runs to a versioned JSONL bundle (`schema_version: 1`, header,
-  run lines followed by their events, an end record with counts and a sha256; optionally
-  gzipped). Values are exported as stored, without derived columns or totals. Each run
-  has a `content_sha256` over canonical JSON with integral floats written as integers, so
-  it is the same on SQLite and Postgres. Each run is read in its own read transaction
-  (REPEATABLE READ on Postgres, BEGIN on SQLite), so a run still being recorded exports
-  consistently; events are streamed in chunks and spooled per run (in memory up to 8 MiB,
-  then an unnamed owner-only temporary file that disappears on close or crash, at most
-  `AGENTFLIGHT_MAX_EXPORT_SPOOL_BYTES`, 1 GiB, or `--max-spool-bytes`). Linked runs only with
-  `--with-children`/`--with-replay-source`, and they count toward the cap: the CLI refuses
-  more than `--max-runs` (1,000) runs and says how many matched; the API refuses more
-  than `AGENTFLIGHT_MAX_EXPORT_RUNS` (500) with `413` before streaming. Nothing is
-  re-redacted unless `--redaction-file` (or `apply_policy=true`) is given; it changes the
-  file only and is recorded in the header. The CLI refuses an unmigrated database. The
-  format and reader are in `agentflight.bundle`.
-- **Run import:** `agentflight-server import FILE|-` (directly on the database) and
-  `POST /v1/import` (new **`import` permission**; `ingest` keys can't import, and
-  `on_conflict=replace` needs `delete` too) read a bundle into the database.
-  - The whole bundle is checked first, writing nothing: the caps
-    (`AGENTFLIGHT_MAX_IMPORT_BYTES` 128 MiB decompressed and `AGENTFLIGHT_MAX_IMPORT_RUNS`
-    500 over HTTP; `--max-bytes` 4 GiB and `--max-runs` 1,000 on the CLI;
-    `AGENTFLIGHT_MAX_BODY_BYTES` per line), an unknown `schema_version`, every run's
-    `content_sha256`, the file's `sha256`, and the target's ingest limits. A truncated,
-    corrupt, too large or newer bundle is refused with nothing written (CLI exit 2, HTTP
-    `400`/`413`).
-  - Then one transaction per run (or `--atomic`/`atomic=true` for the whole bundle),
-    committed after the stored copy is read back and its hash matches. Totals, event
-    columns and the run's fields are recomputed from the events and stored; where the run
-    line disagrees (e.g. a time-derived status), the run is still imported and the
-    report lists the differences in its `adjustments`.
-  - The server's redaction policy is applied as at ingest (reports merged into the
-    bundle's map), and the run's hash is taken after it, so a second import is
-    `unchanged`.
-  - A run id already stored: `--on-conflict skip-identical` (default; different content is
-    a `conflict`, not written, with both hashes in the report; over HTTP only for a key
-    that also has `read`, an import-only key gets `stored with different content`),
-    `replace`, `remap` (every run of the bundle gets a new id keyed on its id and
-    `content_sha256`, not the bundle: the same run with the same content is one copy from
-    any bundle; changed content is a second copy) or `fail`. With `remap`, a parent run or
-    replay source outside the bundle is cleared in the copy (it could name an unrelated
-    local run) and kept in `agentflight.import.original_parent_run_id` /
-    `agentflight.import.original_replay_source_run` (only a well-formed run id; these
-    keys are never redacted, so any other value is dropped).
-  - A span id already stored under another run refuses the run, unless that run is a
-    copy of the same run and the stored span is the same span (parent span, kind, name,
-    start time); events are never overwritten. The check runs in the run's write transaction,
-    after the insert (Postgres imports also take an advisory lock). Runs with a NUL
-    character are refused on Postgres.
-  - One import at a time per server process: a second `POST /v1/import` gets `429` with
-    `Retry-After`. The HTTP body (and CLI stdin) is held between the two passes in an
-    owner-only, unnamed temporary file, closed on every way out and bounded by the caps.
-  - `--dry-run`/`dry_run=true` reports what would happen. The report lists every run as
-    imported, unchanged, remapped, replaced, conflict, refused, failed or skipped, with a
-    reason. CLI exit 1 (HTTP `409`) when some run isn't stored.
-  - Provenance attributes `agentflight.import.bundle_id`, `agentflight.import.imported_at_ns`
-    and (remapped runs) `agentflight.import.original_run_id` (plus the two
-    `original_*` link keys above when set) are added to the run span,
-    protected from redaction and left out of `content_sha256`. Any `agentflight.import.*`
-    found in a bundle is discarded. No migration.
-- **`POST /v1/spans` responses gain `stripped_attributes` (additive):** ingest (also OTLP)
-  removes client-sent `agentflight.import.*` span attributes, which only the importer
-  writes, and reports how many.
-- **Ingest answers `503` with `Retry-After` when SQLite is locked** (a write waited out the
-  busy timeout behind another write, such as an import) instead of `500`, so the SDK
-  retries or spools the spans. Any endpoint gets the same answer for that error.
-- `agentflight.redaction.merge_reports()` merges two `agentflight.redacted` maps.
-- Design for run diff and export/import: `docs/design/run-diff-export.md`.
+**Bundle format: `schema_version: 1` is stable from 0.4.0.** Bundles written by
+0.4.0 will be read by every later 0.x release. From now on, any change to the bundle's
+fields, line types or `content_sha256` rules comes with a new `schema_version`, and newer
+releases keep reading version 1. The reader refuses unknown keys, so even an additive
+change needs a new version. Two real v1 bundles written by 0.4.0 are committed as test
+fixtures, `tests/fixtures/bundle-v1.jsonl` (plain) and `tests/fixtures/bundle-v1.jsonl.gz`
+(gzipped), and `tests/test_bundle_v1_fixture.py` asserts that both import with the same
+pinned `content_sha256` values on SQLite and on Postgres. (Earlier development builds
+called the format "unstable until 0.4.0". No released version wrote bundles before this
+one.)
 
-### Fixed
+**Compatibility (checked with 0.3.0 from PyPI and the 0.4.0 wheel, on SQLite and Postgres
+17):** the 0.3.0 SDK records into a 0.4.0 server with no warnings (runs, sub-agent links and
+statuses as recorded; the runs can be diffed, exported and imported). The 0.4.0 SDK records
+into a 0.3.0 server with no warnings; `agentflight diff` against a 0.3.0 server exits 2 with
+"probably older than this client", and `agentflight diff --local` works. A 0.3.0 database
+needs no migration (revision 0005): a 0.4.0 server starts on it, every field 0.3.0 returned
+for its runs is unchanged, and they can be diffed, exported and imported; a SQLite file is
+switched to WAL on first start. The SDK fix for spans that can't be encoded as JSON (see
+Fixed) is in the 0.4.0 SDK: a 0.3.0 SDK still loses and spools the whole batch, against
+either server.
 
-- **Import: malformed bundles are refused instead of crashing the reader** (each was a
-  `500` on `POST /v1/import` and a traceback from the CLI; now a `BundleError`, so `400`
-  "import refused, nothing written" and CLI exit 2):
-  - a lone UTF-16 surrogate (`"\ud800"`), which raised `UnicodeEncodeError` while hashing;
-  - a value nested about 1,500 levels deep, which raised `RecursionError` in
-    `bundle.normalize`;
-  - a line of 200,000 `[`, which raised `RecursionError` in `json.loads`.
-  Bundle lines are limited to 128 levels of nesting (`bundle.MAX_LINE_DEPTH`), checked by
-  a linear scan before the line is parsed, and `bundle.normalize`/`bundle.canonical`
-  raise `BundleError` themselves. The scan runs only on lines with more than 128 `[`/`{`;
-  on one machine it took 0.27 s for a bracket-dense 16 MiB line (`json.loads` of the
-  same line: 0.37 s).
-- **`POST /v1/import` spools the body before taking the import lock**, so a slow or
-  stalled upload no longer makes every other import get `429`. Spill-file writes run in a
-  worker thread in 1 MiB batches instead of on the event loop. An aborted or over-cap
-  upload closes its spill file and never takes the lock.
-- **Ingest could store values the server couldn't read back:**
-  - a lone surrogate in an attribute or span event attribute (key or value) was a `500`
-    (nothing stored); it is now a `422` naming the attribute (OTLP: that span rejected);
-  - a structured attribute value nested deeply was stored, then broke reading the run
-    (about 500 levels) and export (about 1,000); values are now limited to 100 levels
-    (`422` above that). A run stored before this check with a value deeper than a bundle
-    line allows stops the export with a message naming the run;
-  - a payload or run metadata string whose JSON would decode to a lone surrogate (e.g.
-    `'{"q": "\\ud800"}'`, valid ASCII text) made `GET /v1/runs/{id}` (and ingest, for
-    metadata) a `500`. Such strings, and JSON text nested more than 100 levels, are now
-    returned as the stored string; redaction re-escapes surrogates in JSON it rewrites.
+### Upgrade notes (read before upgrading)
 
-- **Ingest matched run and span ids with `re.match` and `$`,** so an
-  `agentflight.run.parent_run_id` ending in a newline was stored as the run's parent and
-  the exported bundle was then refused. Ids are now matched whole (also in the viewer and
-  the SDK's parent context).
+- **SQLite database files now default to WAL mode** (`PRAGMA journal_mode=WAL`, set on
+  every connection; `AGENTFLIGHT_SQLITE_JOURNAL_MODE`, default `wal`, or `delete`,
+  `truncate`, `persist`). With the rollback journal, a long read (such as an export's
+  per-run read transaction) made every write wait, and writes failed after the 5 s busy
+  timeout. On one machine, exporting a 100,000-span run read for 7.4 s and two ingest
+  requests failed; in WAL mode none did (`docs/benchmarks/export-ingest-2026-11-29.md`).
+  Three warnings:
+  1. **Backups:** a file-copy backup must include the `-wal` file, or checkpoint first
+     (`PRAGMA wal_checkpoint(TRUNCATE)`). `sqlite3 … ".backup"` is safe while the server
+     runs.
+  2. **Network filesystems (NFS, SMB) are unsupported** in WAL mode. Use a local disk or
+     Postgres.
+  3. **Existing databases are converted on first start.** The first connection switches
+     the file to WAL and it stays that way. `-wal` and `-shm` files appear beside it. To
+     keep the old journal, set `AGENTFLIGHT_SQLITE_JOURNAL_MODE=delete`.
+  In-memory databases are unchanged.
+- **New `import` permission (`Permission.IMPORT`).** `POST /v1/import` needs it; `ingest`
+  isn't enough, so a leaked recorder key can't import. `on_conflict=replace` also needs
+  `delete`. The all-permission `AGENTFLIGHT_API_KEY` has it. Scoped keys need it added
+  explicitly, e.g. `AGENTFLIGHT_API_KEYS="key:import"` or `key:import+read`.
+- **`503` with `Retry-After` on a locked database.** A write that waits out SQLite's busy
+  timeout (behind another write, such as an import) now gets `503` with `Retry-After`
+  instead of `500`, on ingest and every other endpoint. The SDK keeps the spans and
+  retries (or spools them), and OTLP exporters retry.
+- **Ingest refuses spans holding values it can't store or read back, one span at a
+  time:** a lone UTF-16 surrogate in an attribute or span event attribute key or value, or
+  a structured attribute value nested more than 100 levels. Before, the first was a `500`
+  for the whole request (nothing stored) and the second was stored and later broke reads
+  and export.
+  - **`POST /v1/spans`:** only the bad span is refused. The rest of the batch is stored
+    and the answer is `202` with the bad spans counted in `rejected` and named in
+    `error_message` (`span <index> (<span_id>): attribute '<key>' ...`, never a value), as
+    for spans whose server-side redaction fails. A whole request is still refused when
+    it doesn't match the schema (`422`, e.g. a malformed id or a name over 255
+    characters) or breaks a size limit (`413`).
+  - **`POST /v1/traces` (OTLP):** a too-deep span is counted in `partial_success` and
+    the rest stored. A lone surrogate can't reach the server (protobuf strings are UTF-8;
+    an OTLP JSON body holding one is a `400`).
+  - **SDK:** a `202` with `rejected` spans is logged in one warning ("the server rejected
+    N spans (not stored, not retried)"); those spans are neither retried nor spooled. A
+    `422` for a whole request drops that batch (one warning, `HTTP 422`); it is sent once,
+    never retried or spooled, and a spooled batch answered `422` on replay is deleted from
+    the spool. Like any non-retryable failure, it ends that export: halves of a split
+    batch not yet sent are kept for the next export (spooled, with a spool).
+- Ingest strips client-sent `agentflight.import.*` attributes, which only the importer
+  writes. `POST /v1/spans` responses gain `stripped_attributes` with the count
+  (additive).
+- SQLite now stores JSON columns with non-ASCII characters as they are, not as `\uXXXX`
+  escapes. Existing rows are unchanged.
+- No database migration: the schema is still at revision 0005.
 
-### Behaviour changes
+### Added: run diff
 
-- Ingest answers `422` for a lone surrogate or an attribute value nested more than 100
-  levels (see Fixed). On `POST /v1/spans` these are `422`, not `413` (size limits are
-  still `413`).
-- A second `POST /v1/import` gets its `429` after its body has been uploaded, not before.
+- **Core:** `agentflight.diff_runs(base, head)` returns a `RunDiff`.
+  - **What it compares:** two run documents (`GET /v1/runs/{id}` responses or
+    `Recording.run`). It reports matched spans, what changed in each pair (with JSON paths
+    and capped text diffs), added and removed spans, and run-level deltas. Timing and
+    usage are reported but never count as a difference on their own.
+  - **Matching:** a replay or fork is paired with its source by step index. Other runs
+    are matched through the span tree.
+  - **Redacted values:** they are never reported as equal; they come out `unknown`.
+  - **Limits:** set in `DiffOptions` and checked before any work (`DiffTooLarge`). The
+    defaults come from a one-machine benchmark (`docs/benchmarks/diff-caps-2026-11-29.md`).
+  - `Recording.diff(other)` is a shortcut for the same comparison.
+- **API:** `GET /v1/runs/{base_id}/diff/{head_id}` (read permission;
+  `payload_diffs=false` skips text diffs).
+  - `404` for an unknown or malformed id.
+  - `413` over `AGENTFLIGHT_MAX_DIFF_SPANS` (10,000) or `AGENTFLIGHT_MAX_DIFF_CHARS` (32 Mi
+    characters of stored JSON), checked before payloads load.
+  - `429` with `Retry-After: 2` when `AGENTFLIGHT_MAX_CONCURRENT_DIFFS` (2 per process)
+    diffs are running.
+  - Diffs run in **worker processes**, one per slot, so they don't stall span ingest
+    (`AGENTFLIGHT_DIFF_PROCESSES=false` for a thread). A dead worker is a `503`.
+- **Viewer:** `/ui/diff?base=…&head=…` shows matched spans as a tree with what changed,
+  plus a lazily loaded panel per span pair.
+  - Redacted or truncated values show as "not comparable".
+  - Replays and forks link to "Compare with source run".
+  - The run list gains "Use as base" and "Compare as head".
+- **CLI:** `agentflight diff BASE HEAD` compares two run ids on a server, or two saved
+  runs offline.
+  - Exit codes: 0 same, 1 different, 3 not comparable (1 with `--strict`), 2 on errors.
+  - Options: `--json`, `--no-payloads`, `--retries` (retries `429` honouring
+    `Retry-After`), and `--local`.
+
+### Added: export and import
+
+- **Export:** `agentflight-server export` (on the database), `GET /v1/runs/{id}/export`
+  and `GET /v1/export` (read permission) write runs to a versioned JSONL bundle.
+  - **Format:** `schema_version: 1`, optionally gzipped. Each run has a `content_sha256`
+    that is the same on SQLite and Postgres, and the file ends with an end record holding
+    counts and a sha256.
+  - **Consistency:** each run is read in its own read transaction and spooled (8 MiB in
+    memory, then an owner-only unnamed temporary file capped by
+    `AGENTFLIGHT_MAX_EXPORT_SPOOL_BYTES`, 1 GiB).
+  - **Caps:** `--max-runs` 1,000 on the CLI; `AGENTFLIGHT_MAX_EXPORT_RUNS` 500 on the API,
+    `413` before streaming.
+  - **Options:** linked runs with `--with-children` / `--with-replay-source`; export-time
+    redaction with `--redaction-file` / `apply_policy=true`.
+  - The reader is `agentflight.bundle`.
+- **Import:** `agentflight-server import FILE|-` and `POST /v1/import` (the `import`
+  permission).
+  - **Validate first:** the whole bundle is checked before anything is written: size caps
+    (`AGENTFLIGHT_MAX_IMPORT_BYTES` 128 MiB and `AGENTFLIGHT_MAX_IMPORT_RUNS` 500 over
+    HTTP; `--max-bytes` 4 GiB and `--max-runs` 1,000 on the CLI), format, hashes, and the
+    target's ingest limits. A bad bundle is refused with nothing written (`400`/`413`, CLI
+    exit 2).
+  - **Write:** one transaction per run (`--atomic` for the whole bundle), committed after
+    the stored copy is read back and its hash matches. Run fields and totals are
+    recomputed from the events; differences from the run line are reported as
+    `adjustments`. The server's redaction policy applies as at ingest, and the hash is
+    taken after it, so a second import is `unchanged`.
+  - **Conflicts:** `on_conflict=skip-identical` (default), `replace` (needs `delete`),
+    `remap` or `fail`.
+    - `remap` gives every run of the bundle a deterministic new id from its id and
+      content, so the same run is one copy from any bundle.
+    - With `remap`, a parent or replay-source link to a run outside the bundle is cleared,
+      and the original id is kept in `agentflight.import.original_parent_run_id` /
+      `original_replay_source_run` (well-formed run ids only).
+    - Over HTTP, conflict and span-clash reasons describe the stored run only to a key
+      that also has `read`; an import-only key gets "stored with different content". This
+      applies to dry runs too.
+  - **Span ids:** a span id already stored under another run refuses the run, unless that
+    run is a copy of the same run holding the same span (same parent, kind, name and start
+    time). The check runs inside the write transaction (Postgres imports take an advisory
+    lock).
+  - **Provenance:** `agentflight.import.bundle_id`, `imported_at_ns` and
+    `original_run_id` (when remapped), plus the two `original_*` link keys when set. These
+    are protected from redaction and left out of `content_sha256`.
+  - **One import at a time** per server process: `429` with `Retry-After` for a second
+    one. The body is spooled to an owner-only unnamed file first (writes off the event
+    loop), and the lock is taken after, so a slow upload can't block other imports.
+  - `--dry-run` / `dry_run=true` reports without writing. CLI exit 1 / HTTP `409` when
+    some run isn't stored.
+- **Reader and ingest hardening:**
+  - **Reader:** malformed bundles are refused with `400` "import refused, nothing
+    written" instead of crashing: lone surrogates, lines nested more than 128 levels
+    (checked by a linear scan before parsing), and lines like 200,000 `[`.
+  - **Read paths:** a stored string whose JSON would decode to a lone surrogate, or nest
+    more than 100 levels, is returned as the stored string instead of a `500`.
+  - Postgres refuses NUL characters in an imported run, naming the span.
+- Design notes: `docs/design/run-diff-export.md`. Benchmarks are in
+  `docs/benchmarks/` (each one machine).
 
 ### Changed
 
-- **License:** AgentFlight is now licensed under the Apache License, Version 2.0
-  (SPDX `Apache-2.0`) instead of MIT. `LICENSE` holds the full Apache 2.0 text and the
-  package metadata declares `license = "Apache-2.0"`. Releases up to and including 0.3.0
-  were published under MIT.
+- The viewer's security headers come from a plain ASGI middleware. An aborted streamed
+  export now reaches the client as an incomplete transfer.
+- The replay step definition moved to `agentflight.steps`. `agentflight.replayer.Step`
+  and `STEP_KINDS` still import from the old place.
+- `agentflight.redaction.merge_reports()` merges two `agentflight.redacted` maps.
+- **Release workflow:** before anything is uploaded, `scripts/smoke_release.py` checks the
+  built sdist and wheel (`twine check --strict`, the Apache-2.0 `LICENSE` and
+  `License-Expression` in both) and runs an end-to-end test of the wheel in a fresh venv
+  (ingest, diff, export, import, viewer headers). The upload job publishes those exact
+  files (sha256 checked) and waits for a required reviewer on the `pypi` environment. The
+  same script runs against a PyPI install with `--pypi VERSION`.
 
-- **Bundle format (unstable until 0.4.0):** `content_sha256` now leaves out only the
-  named import provenance attributes (`bundle_id`, `imported_at_ns`, `original_run_id`,
-  and the new `original_parent_run_id` and `original_replay_source_run`), not every
-  `agentflight.import.*` key. Bundles written before with other `agentflight.import.*`
-  keys hash differently.
+### Fixed
 
-- The viewer's security headers are added by a plain ASGI middleware instead of
-  `@app.middleware("http")`, which ended a failed streamed response cleanly; an aborted
-  export now reaches the client as an incomplete transfer. An unhandled error under `/ui`
-  now also gets them: the middleware sends the `500` itself (Starlette's outermost error
-  handler, which sent it before, runs outside the middleware).
-
-- **Behaviour change: SQLite database files use WAL mode** (`PRAGMA journal_mode=WAL`, set
-  on every connection; `AGENTFLIGHT_SQLITE_JOURNAL_MODE`, default `wal`, or `delete`,
-  `truncate`, `persist`). With the rollback journal, a long read (an export's per-run read
-  transaction) made every write wait, and writes failed after the 5 s busy timeout: on
-  one machine, exporting a 100,000-span run read for 7.4 s and two ingest requests failed;
-  in WAL mode none did (`docs/benchmarks/export-ingest-2026-11-29.md`,
-  `scripts/bench_export_ingest.py`). The mode is stored in the file and adds `-wal` and
-  `-shm` files beside it. Existing databases are converted on first start (the first
-  connection switches the file to WAL, and it stays so). File-copy backups must include
-  the `-wal` file, or checkpoint first (`PRAGMA wal_checkpoint(TRUNCATE)`); `sqlite3
-  ... ".backup"` is safe while running. Network filesystems (NFS, SMB) are unsupported
-  in WAL mode; use a local disk or Postgres. In-memory databases are unchanged.
-
-- SQLite now stores JSON columns with non-ASCII characters as they are (not `\uXXXX`
-  escapes), so the diff size count is the same on SQLite and Postgres. Existing rows are
-  unchanged.
-
-- The definition of a replay step moved from `agentflight.replayer` to the new
-  `agentflight.steps`, so replay and diff share it. `agentflight.replayer.Step` and
-  `STEP_KINDS` are still importable from the old place. No behaviour change.
+- **Unhandled errors under `/ui` were sent without the viewer's security headers**
+  (`Content-Security-Policy`, `X-Content-Type-Options`, `X-Frame-Options`,
+  `Referrer-Policy`): Starlette's outermost error handler sent the `500` outside the
+  header middleware. The middleware now sends that `500` itself, with the headers.
+- **Run and span ids were matched with `re.match` and `$`,** which also matches before a
+  trailing newline: an `agentflight.run.parent_run_id` ending in `\n` was stored as the
+  run's parent and the exported bundle was then refused. Ids are now matched whole in
+  ingest, the viewer and the SDK's parent context.
+- **SDK: a span that can't be encoded as JSON blocked its whole batch.** A lone UTF-16
+  surrogate (for example in an exception message) or NaN/Infinity in an attribute made
+  encoding the request fail before sending (httpx 0.28 and later encode the body as UTF-8
+  JSON without NaN); the whole batch was treated as a transport
+  error, retried and spooled, and failed the same way on every replay until the spool
+  file aged out (and the warning included the request body). Now only that span is
+  dropped (one warning without values, not retried, not spooled) and the rest of the
+  batch is sent; an already spooled batch is sent without it.
+- **Changelog wording (OTLP and lone surrogates):** an earlier entry for this release
+  said a lone surrogate sent over OTLP rejects only that span. OTLP can't carry one: the
+  protobuf body holds UTF-8 strings, and an OTLP JSON body with one is refused with `400`
+  (nothing stored).
 
 ## 0.3.0 (2026-11-28)
 

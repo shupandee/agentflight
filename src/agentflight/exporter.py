@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import time
 from collections.abc import Sequence
@@ -92,6 +93,15 @@ class _Outcome:
 Payload = dict[str, Any]
 
 
+def _encodable(item: Payload) -> bool:
+    """Whether a span can be sent: UTF-8 JSON without NaN or Infinity, as httpx encodes it."""
+    try:
+        json.dumps(item, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    except (UnicodeEncodeError, ValueError):
+        return False
+    return True
+
+
 class AgentFlightExporter(SpanExporter):
     """POSTs batches of spans as JSON to ``{endpoint}/v1/spans``.
 
@@ -107,10 +117,12 @@ class AgentFlightExporter(SpanExporter):
     (transport error, timeout, 5xx, 408/425/429, credentials, attempt cap, deadline) are
     written to disk instead of dropped, and every later ``export()`` first sends what is
     spooled, oldest first, within the same attempt cap. Spans the server rejects for good
-    (a single span over the body cap, other 4xx) are not spooled. Spans the server accepted
-    the request for but didn't store (``rejected`` in its ``202`` reply, from server-side
-    redaction in ``reject`` mode) are logged in one warning per export, and neither retried
-    nor spooled.
+    (a single span over the body cap, ``422`` and other 4xx) are dropped, not retried and
+    not spooled, as are spans that can't be encoded as JSON (a lone UTF-16 surrogate, or
+    NaN/Infinity), which are dropped alone before sending. Spans the server accepted
+    the request for but didn't store (``rejected`` in its ``202`` reply: values it can't
+    store, or server-side redaction in ``reject`` mode) are logged in one warning per
+    export, and neither retried nor spooled.
 
     An ``httpx.Client`` can be injected (useful for tests or custom auth/TLS).
     """
@@ -243,6 +255,25 @@ class AgentFlightExporter(SpanExporter):
             response = self._client.post(
                 self._url, json={"spans": items}, headers=self._headers, **extra
             )
+        except (UnicodeEncodeError, ValueError) as exc:
+            # Raised while encoding the body, before anything is sent, when a span holds a
+            # lone UTF-16 surrogate (not valid UTF-8) or NaN/Infinity (not JSON). Such a
+            # span can never be sent: drop it alone, never retry or spool it, and send the rest.
+            sendable = [item for item in items if _encodable(item)]
+            dropped = len(items) - len(sendable)
+            if dropped == 0:  # something else (e.g. a header): may clear up
+                out.fail(state.abort(repr(exc)))
+                out.retry.extend(items)
+                return
+            state.remaining += 1  # nothing was sent
+            out.fail(
+                f"{dropped} span(s) can't be encoded as JSON (a lone UTF-16 surrogate, or "
+                "NaN/Infinity); dropped, not retried"
+            )
+            out.lost += dropped
+            if sendable:
+                self._send(sendable, state, out)
+            return
         except Exception as exc:
             out.fail(state.abort(repr(exc)))
             out.retry.extend(items)

@@ -144,7 +144,8 @@ def _limit_problem(span: SpanIn, settings: Settings) -> str | None:
 
 
 def check_spans(spans: list[SpanIn], settings: Settings) -> None:
-    """Raise 413 if a batch breaks a configured limit. Nothing is stored in that case."""
+    """Raise 413 if a batch breaks a configured size limit. Nothing is stored in that case
+    (the SDK splits a batch on 413 until the oversized span is alone)."""
     if len(spans) > settings.max_spans_per_batch:
         raise PayloadTooLarge(
             f"{len(spans)} spans in one batch; the limit is {settings.max_spans_per_batch}"
@@ -153,6 +154,18 @@ def check_spans(spans: list[SpanIn], settings: Settings) -> None:
         problem = _limit_problem(span, settings)
         if problem is not None:
             raise PayloadTooLarge(f"span {i} ({span.span_id}): {problem}")
+
+
+def split_unstorable(spans: list[SpanIn]) -> tuple[list[SpanIn], list[str]]:
+    """The spans that can be stored, and why each other one can't (:func:`content_problem`:
+    a lone surrogate or a value nested too deep). Only those spans are rejected, like
+    spans whose server-side redaction failed; the rest of the batch is stored."""
+    kept: list[SpanIn] = []
+    rejected: list[str] = []
+    for i, span in enumerate(spans):
         problem = content_problem(span)
-        if problem is not None:
-            raise HTTPException(status_code=422, detail=f"span {i} ({span.span_id}): {problem}")
+        if problem is None:
+            kept.append(span)
+        else:
+            rejected.append(f"span {i} ({span.span_id}): {problem}")
+    return kept, rejected
