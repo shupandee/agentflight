@@ -36,6 +36,7 @@ from agentflight.server.viewer import install_viewer
 
 DATABASE_LOCKED_RETRY_AFTER = "2"  # seconds
 IMPORT_BUSY_RETRY_AFTER = "5"  # seconds
+SPOOL_WRITE_BATCH = 1024 * 1024  # bytes of an import body per spill-file write
 
 
 def get_session(request: Request) -> Iterator[Session]:
@@ -481,7 +482,8 @@ def create_app(engine: Engine | None = None, settings: Settings | None = None) -
         one transaction per run, with the server's redaction policy applied. 200 with the
         report when every run is stored (imported, unchanged, remapped, replaced), 409
         with the same report when some run isn't. One import at a time per server
-        process: 429 with Retry-After while another runs."""
+        process: 429 with Retry-After while another runs (checked once the body has
+        been received, so a slow upload never blocks another import)."""
         if on_conflict == "replace":
             denied = authorize(request, Permission.DELETE)
             if denied is not None:
@@ -490,27 +492,17 @@ def create_app(engine: Engine | None = None, settings: Settings | None = None) -
                     detail=f"on_conflict=replace needs the delete permission ({denied.detail})",
                     headers=denied.headers,
                 )
-        if not app.state.import_lock.acquire(blocking=False):
-            raise HTTPException(
-                status_code=429,
-                detail="another import is running on this server; retry later",
-                headers={"Retry-After": IMPORT_BUSY_RETRY_AFTER},
-            )
-        try:
-            return await run_import(request, on_conflict, dry_run, atomic)
-        finally:
-            app.state.import_lock.release()
-
-    async def run_import(
-        request: Request, on_conflict: str, dry_run: bool, atomic: bool
-    ) -> JSONResponse:
-        # The body is held between the two passes in an export spill file: owner-only,
-        # unnamed (gone on close or crash), closed on every way out, and bounded by
-        # AGENTFLIGHT_MAX_BODY_BYTES (BodySizeLimit, and counted here too).
+        # The body is spooled first, then the import lock is taken: a slow upload holds
+        # only its own spill file, never the lock, so it can't block other imports. The
+        # spill file is the export one: owner-only, unnamed (gone on close or crash),
+        # closed on every way out, and bounded by AGENTFLIGHT_MAX_BODY_BYTES
+        # (BodySizeLimit, and counted here too). Writes go to a worker thread in batches
+        # of SPOOL_WRITE_BATCH bytes, so disk I/O never stalls the event loop.
         fh = export.spill_file()
         source = importer.SpooledSource(fh)
         try:
             size = 0
+            pending = bytearray()
             async for chunk in request.stream():  # 413 past AGENTFLIGHT_MAX_BODY_BYTES
                 size += len(chunk)
                 if size > settings.max_body_bytes:
@@ -518,31 +510,50 @@ def create_app(engine: Engine | None = None, settings: Settings | None = None) -
                         status_code=413,
                         detail=f"body over AGENTFLIGHT_MAX_BODY_BYTES ({settings.max_body_bytes})",
                     )
-                fh.write(chunk)
-            limits = importer.ImportLimits(
-                max_bytes=settings.max_import_bytes,
-                max_line_bytes=settings.max_body_bytes,
-                max_runs=settings.max_import_runs,
-            )
-            try:
-                report = await run_in_threadpool(
-                    importer.import_bundle,
-                    app.state.sessions,
-                    source,
-                    settings=settings,
-                    limits=limits,
-                    policy=policy,
-                    on_conflict=on_conflict,
-                    dry_run=dry_run,
-                    atomic=atomic,
-                )
-            except importer.ImportRefused as exc:
+                pending += chunk
+                if len(pending) >= SPOOL_WRITE_BATCH:
+                    await run_in_threadpool(fh.write, bytes(pending))
+                    pending.clear()
+            if pending:
+                await run_in_threadpool(fh.write, bytes(pending))
+            if not app.state.import_lock.acquire(blocking=False):
                 raise HTTPException(
-                    status_code=413 if exc.too_large else 400,
-                    detail=f"import refused, nothing written: {exc}",
-                ) from exc
+                    status_code=429,
+                    detail="another import is running on this server; retry later",
+                    headers={"Retry-After": IMPORT_BUSY_RETRY_AFTER},
+                )
+            try:
+                return await run_import(source, on_conflict, dry_run, atomic)
+            finally:
+                app.state.import_lock.release()
         finally:
             source.close()
+
+    async def run_import(
+        source: importer.Source, on_conflict: str, dry_run: bool, atomic: bool
+    ) -> JSONResponse:
+        limits = importer.ImportLimits(
+            max_bytes=settings.max_import_bytes,
+            max_line_bytes=settings.max_body_bytes,
+            max_runs=settings.max_import_runs,
+        )
+        try:
+            report = await run_in_threadpool(
+                importer.import_bundle,
+                app.state.sessions,
+                source,
+                settings=settings,
+                limits=limits,
+                policy=policy,
+                on_conflict=on_conflict,
+                dry_run=dry_run,
+                atomic=atomic,
+            )
+        except importer.ImportRefused as exc:
+            raise HTTPException(
+                status_code=413 if exc.too_large else 400,
+                detail=f"import refused, nothing written: {exc}",
+            ) from exc
         return JSONResponse(report.to_dict(), status_code=200 if report.ok else 409)
 
     install_viewer(app, settings)

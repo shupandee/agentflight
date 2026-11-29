@@ -143,6 +143,10 @@ All notable changes to AgentFlight. The HTTP API is versioned by its `/v1` prefi
   raise `BundleError` themselves. The scan runs only on lines with more than 128 `[`/`{`;
   on one machine it took 0.27 s for a bracket-dense 16 MiB line (`json.loads` of the
   same line: 0.37 s).
+- **`POST /v1/import` spools the body before taking the import lock**, so a slow or
+  stalled upload no longer makes every other import get `429`. Spill-file writes run in a
+  worker thread in 1 MiB batches instead of on the event loop. An aborted or over-cap
+  upload closes its spill file and never takes the lock.
 - **Ingest could store values the server couldn't read back:**
   - a lone surrogate in an attribute or span event attribute (key or value) was a `500`
     (nothing stored); it is now a `422` naming the attribute (OTLP: that span rejected);
@@ -160,6 +164,7 @@ All notable changes to AgentFlight. The HTTP API is versioned by its `/v1` prefi
 - Ingest answers `422` for a lone surrogate or an attribute value nested more than 100
   levels (see Fixed). On `POST /v1/spans` these are `422`, not `413` (size limits are
   still `413`).
+- A second `POST /v1/import` gets its `429` after its body has been uploaded, not before.
 
 ### Changed
 
