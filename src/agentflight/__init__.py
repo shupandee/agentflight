@@ -1,5 +1,6 @@
 """AgentFlight: a black box recorder for AI agents."""
 
+from agentflight.diff import DiffOptions, DiffTooLarge, RunDiff, diff_runs
 from agentflight.exporter import AgentFlightExporter
 from agentflight.replayer import (
     ForkSession,
@@ -32,6 +33,8 @@ from agentflight.sdk import (
 
 __all__ = [
     "AgentFlightExporter",
+    "DiffOptions",
+    "DiffTooLarge",
     "ForkSession",
     "LLMCall",
     "Recorder",
@@ -41,9 +44,11 @@ __all__ = [
     "ReplayError",
     "ReplaySession",
     "ReplayedError",
+    "RunDiff",
     "RunHandle",
     "configure",
     "decision",
+    "diff_runs",
     "error",
     "failure_id",
     "flush",

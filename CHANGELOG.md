@@ -4,6 +4,40 @@ All notable changes to AgentFlight. The HTTP API is versioned by its `/v1` prefi
 "HTTP API versioning" under 0.1.0); every change that can break a client is listed under
 **Behaviour changes**.
 
+## Unreleased
+
+### Added
+
+- **Run diff (Python API):** `agentflight.diff_runs(base, head)` compares two run documents
+  (`GET /v1/runs/{id}` responses, or `Recording.run` from a saved recording) and returns a
+  `RunDiff`. It reports which spans match, what changed in each pair (status, errors,
+  model, inputs, outputs, other attributes, span events, with JSON paths and a capped
+  text diff), spans added or removed, and run-level deltas. Timing and usage (tokens,
+  cost) are reported but never count as a difference by themselves.
+  - A replay or fork is paired with its source run by step index (from
+    `agentflight.replay.step`).
+  - Other spans are matched through the span tree in three passes: the same name and
+    identical input first, then the same name in order, then the same kind.
+  - Redacted values are never reported as equal. They come out `unknown`, and only the
+    redaction metadata (rule names and counts) is compared. When a value is redacted on
+    one side only, neither value is shown. The same applies to
+    truncated values whose stored prefixes agree. `RunDiff.status` is `same`,
+    `different` or `not_comparable`, and `RunDiff.exit_code(strict=...)` gives the exit
+    code a CLI will use.
+  - Limits, checked before any work: `DiffOptions(max_spans=10_000,
+    max_chars=64 * 1024 * 1024, max_difflib_chars=200_000,
+    max_difflib_total_chars=2_000_000)`, all in characters. Going over the span or
+    character limit raises `DiffTooLarge`. `max_diff_lines=200` and `max_paths=50` are
+    presentation picks (not benchmarked) and are adjustable too. The defaults come from a one-machine benchmark,
+    `scripts/bench_diff.py`; results are in `docs/benchmarks/diff-caps-2026-11-29.md`.
+- Design for run diff and export/import: `docs/design/run-diff-export.md`.
+
+### Changed
+
+- The definition of a replay step moved from `agentflight.replayer` to the new
+  `agentflight.steps`, so replay and diff share it. `agentflight.replayer.Step` and
+  `STEP_KINDS` are still importable from the old place. No behaviour change.
+
 ## 0.3.0 (2026-11-28)
 
 Sub-agent runs, server-side redaction, and spool fixes. Upgrade the server with
