@@ -18,9 +18,11 @@ The bundle is read twice:
    stored run of the same id: ``unchanged`` if equal, else ``--on-conflict`` decides. Run
    totals, event columns and the run's fields are recomputed from the events; nothing
    derived is taken from the bundle, and any ``agentflight.import.*`` in it is replaced
-   by this import's provenance. A span id already stored under another run (not a copy
-   of the same run) refuses the run, checked inside the write transaction after the
-   insert. Before commit the stored copy is read back and its hash compared.
+   by this import's provenance. With ``remap``, links to runs outside the bundle are
+   cleared and kept as provenance. A span id already stored under another run refuses
+   the run unless that run is a copy of the same run holding the same span, checked
+   inside the write transaction after the insert. Before commit the stored copy is read
+   back and its hash compared.
 
 A run is committed only after the reader has checked its ``content_sha256`` (at the next
 run line or the end record); pass 1 has already checked the file hash. Input that can't be
@@ -440,7 +442,10 @@ class Import:
         dry_run: bool = False,
         atomic: bool = False,
         now_ns: Callable[[], int] = time.time_ns,
+        details: bool = True,
     ) -> None:
+        """``details=False`` keeps reasons from describing stored runs (another run's id,
+        a stored run's hash, status or size): for a caller that may import but not read."""
         if on_conflict not in ON_CONFLICT:
             raise ValueError(f"on_conflict must be one of {ON_CONFLICT}")
         self.sessions = session_factory
@@ -452,6 +457,7 @@ class Import:
         self.dry_run = dry_run
         self.atomic = atomic
         self.now_ns = now_ns
+        self.details = details
 
     def _read(self, raw: IO[bytes]) -> Iterator[bundle.Record]:
         return bundle.read(
@@ -603,6 +609,10 @@ class _PendingRun:
     marked: bool = False
     problem: str | None = None
     rejected: list[str] = field(default_factory=list)
+    # span id -> (parent span id, kind, name, start) as it will be stored
+    identity: dict[str, tuple[Any, ...]] = field(default_factory=dict)
+    # remap: provenance keeping links to runs outside the bundle (cleared in the copy)
+    external: dict[str, Any] = field(default_factory=dict)
 
     def close(self) -> None:
         self.spool.close()
@@ -628,6 +638,7 @@ class _Writer:
         attributes[A.IMPORT_IMPORTED_AT] = self.job.now_ns()
         if pending.stored_id != pending.run["id"]:
             attributes[A.IMPORT_ORIGINAL_RUN_ID] = pending.run["id"]
+        attributes.update(pending.external)
         pending.marked = True
 
     def event(self, pending: _PendingRun, event: dict[str, Any]) -> None:
@@ -637,11 +648,19 @@ class _Writer:
         attributes = dict(strip_import_attributes(event["attributes"]))
         root_id = pending.checked.root_span_id
         is_root = event["span_id"] == root_id
-        if is_root and self.id_map:
-            for key in (A.RUN_PARENT_RUN_ID, A.REPLAY_SOURCE_RUN):
-                value = attributes.get(key)
+        if is_root and self.job.on_conflict == "remap":
+            # Links to runs in the bundle follow their remapped ids. A link to a run that
+            # isn't in the bundle is cleared: every run of a remap import gets a new id, so
+            # the old one may name an unrelated run here. The bundle's value is kept as
+            # provenance (agentflight.import.original_*), outside the content hash.
+            for key, original in _EXTERNAL_LINKS:
+                if key not in attributes:
+                    continue
+                value = attributes[key]
                 if isinstance(value, str) and value in self.id_map:
                     attributes[key] = self.id_map[value]
+                else:
+                    pending.external[original] = attributes.pop(key)
         event = {**event, "attributes": attributes}
         if self.job.policy is not None:
             try:
@@ -666,6 +685,9 @@ class _Writer:
                 )
                 return
         pending.spans.append(event["span_id"])
+        pending.identity[event["span_id"]] = _identity(
+            event["parent_span_id"], event["kind"], event["name"], event["start_time_ns"]
+        )
         try:
             pending.spool.write(bundle.canonical(event) + b"\n")
         except export.ExportError:
@@ -714,23 +736,40 @@ class _Writer:
     def _span_clash(
         self, session: Session, pending: _PendingRun, row: dict[str, Any]
     ) -> str | None:
-        """A span id of this run stored under another run that isn't a copy of it. Runs
-        inside the run's write transaction, after its events are inserted."""
+        """A span id of this run stored under another run, unless that run is a copy of
+        this one (the same lineage: its id, or the id it was remapped from, is this run's
+        id in the bundle) *and* the stored span is the same span (same parent, kind, name
+        and start time). The lineage alone comes from the bundle, which can name any
+        run; the span check stops a bundle that names a stored run from reusing its span
+        ids for different spans. Runs inside the run's write transaction, after its
+        events are inserted."""
         mine = pending.run["id"]  # this run's lineage: its id in the bundle (before remap)
         lineage: dict[str, str] = {}
         for chunk in service._chunks(pending.spans):
             clashes = session.execute(
-                select(Event.span_id, Event.run_id).where(
-                    Event.span_id.in_(chunk), Event.run_id != row["id"]
-                )
+                select(
+                    Event.span_id,
+                    Event.run_id,
+                    Event.parent_span_id,
+                    Event.kind,
+                    Event.name,
+                    Event.start_time_ns,
+                ).where(Event.span_id.in_(chunk), Event.run_id != row["id"])
             )
-            for span_id, other in clashes:
+            for span_id, other, parent, kind, name, start in clashes:
                 if other not in lineage:
                     lineage[other] = self._lineage(session, other)
+                where = f"run {other}" if self.job.details else "another run"
                 if lineage[other] != mine:
                     return (
-                        f"span {span_id} is already stored under run {other}, which isn't "
+                        f"span {span_id} is already stored under {where}, which isn't "
                         "a copy of this run (span ids must not be reused across runs)"
+                    )
+                if _identity(parent, kind, name, start) != pending.identity[span_id]:
+                    return (
+                        f"span {span_id} is already stored under {where}, a copy of this "
+                        "run, as a different span (a copy keeps each span's parent, kind, "
+                        "name and start time)"
                     )
         return None
 
@@ -766,9 +805,12 @@ class _Writer:
                 outcome.reason = "already stored, identical"
                 return False
             if job.on_conflict != "replace":
+                outcome.status = CONFLICT
+                if not job.details:  # import-only: nothing about the stored run
+                    outcome.reason = "stored with different content"
+                    return False
                 stored = session.get(Run, row["id"])
                 assert stored is not None
-                outcome.status = CONFLICT
                 outcome.reason = (
                     f"run {row['id']} is stored with different content (stored "
                     f"content_sha256 {existing}, status {stored.status}, last_seen_ns "
@@ -864,6 +906,17 @@ class _Writer:
         return False
 
 
+_EXTERNAL_LINKS = (
+    (A.RUN_PARENT_RUN_ID, A.IMPORT_ORIGINAL_PARENT_RUN_ID),
+    (A.REPLAY_SOURCE_RUN, A.IMPORT_ORIGINAL_REPLAY_SOURCE_RUN),
+)
+
+
+def _identity(parent: Any, kind: Any, name: Any, start: Any) -> tuple[Any, ...]:
+    """What makes two stored spans with one span id the same span, for a copy of a run."""
+    return (parent, kind, name, start)
+
+
 class _Mismatch(Exception):
     pass
 
@@ -882,6 +935,7 @@ def import_bundle(
     on_conflict: str = DEFAULT_ON_CONFLICT,
     dry_run: bool = False,
     atomic: bool = False,
+    details: bool = True,
 ) -> ImportReport:
     job = Import(
         session_factory,
@@ -892,5 +946,6 @@ def import_bundle(
         on_conflict=on_conflict,
         dry_run=dry_run,
         atomic=atomic,
+        details=details,
     )
     return job.run()

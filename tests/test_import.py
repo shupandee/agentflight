@@ -287,18 +287,64 @@ def test_import_remap_is_deterministic_and_rewrites_parent_and_replay_source(
     assert {r.stored_id for r in again.runs} == set(new.values())
 
 
-def test_import_remap_leaves_external_references(engine: Engine, source: Engine) -> None:
+def test_import_remap_clears_external_references_and_keeps_them_as_provenance(
+    engine: Engine, source: Engine
+) -> None:
+    """With remap every run gets a new id, so an id outside the bundle may name an
+    unrelated run here (X_RUN below): the link is cleared, the bundle's value kept."""
+    store(engine, X_RUN, ["unrelated local run"])
     store(source, C_RUN, ["child"], **{A.RUN_PARENT_RUN_ID: X_RUN})
-    store(source, R_RUN, ["one"], **{A.REPLAY_SOURCE_RUN: X_RUN})
+    store(source, R_RUN, ["one"], **{A.REPLAY_SOURCE_RUN: X_RUN, A.REPLAY_MODE: "replay"})
     data = export_bytes(source, [C_RUN, R_RUN])
     assert do_import(engine, data, on_conflict="remap").ok
     hashes = run_hashes(data)
     new_c = importer.remapped_id(C_RUN, hashes[C_RUN])
-    with session_factory(engine)() as session:
-        assert session.get(Run, new_c).parent_run_id == X_RUN  # type: ignore[union-attr]
-    assert root_attrs(engine, new_c)[A.RUN_PARENT_RUN_ID] == X_RUN
     new_r = importer.remapped_id(R_RUN, hashes[R_RUN])
-    assert root_attrs(engine, new_r)[A.REPLAY_SOURCE_RUN] == X_RUN
+    with session_factory(engine)() as session:
+        child = session.get(Run, new_c)
+        assert child is not None
+        assert (child.parent_run_id, child.parent_span_id, child.parent_source) == (
+            None,
+            None,
+            None,
+        )
+    child_attrs = root_attrs(engine, new_c)
+    assert A.RUN_PARENT_RUN_ID not in child_attrs
+    assert child_attrs[A.IMPORT_ORIGINAL_PARENT_RUN_ID] == X_RUN
+    assert child_attrs[A.IMPORT_ORIGINAL_RUN_ID] == C_RUN
+    replay_attrs = root_attrs(engine, new_r)
+    assert A.REPLAY_SOURCE_RUN not in replay_attrs
+    assert replay_attrs[A.IMPORT_ORIGINAL_REPLAY_SOURCE_RUN] == X_RUN
+    assert replay_attrs[A.REPLAY_MODE] == "replay"  # the rest of the replay record stays
+    for key in (A.IMPORT_ORIGINAL_PARENT_RUN_ID, A.IMPORT_ORIGINAL_REPLAY_SOURCE_RUN):
+        assert redaction.is_protected(key) and key in bundle.HASH_IGNORED_ATTRIBUTES
+    # deterministic: the same bundle again is unchanged, not a second copy
+    again = do_import(engine, data, on_conflict="remap")
+    assert set(statuses(again).values()) == {importer.UNCHANGED}
+    assert run_ids(engine) == {X_RUN, new_c, new_r}
+    # exported again: the provenance travels; another import replaces it with its own
+    copy = export_bytes(engine, [new_c])
+    assert A.IMPORT_ORIGINAL_PARENT_RUN_ID.encode() in copy
+    third = new_engine()
+    assert do_import(third, copy).ok
+    assert A.IMPORT_ORIGINAL_PARENT_RUN_ID not in root_attrs(third, new_c)
+
+
+def test_import_remap_keeps_links_inside_the_bundle_and_without_remap_external_ones(
+    engine: Engine, source: Engine
+) -> None:
+    data = family(source)  # the child and the replay point at the parent, in the bundle
+    assert do_import(engine, data, on_conflict="remap").ok
+    hashes = run_hashes(data)
+    new_p = importer.remapped_id(P_RUN, hashes[P_RUN])
+    child = root_attrs(engine, importer.remapped_id(C_RUN, hashes[C_RUN]))
+    assert child[A.RUN_PARENT_RUN_ID] == new_p
+    assert A.IMPORT_ORIGINAL_PARENT_RUN_ID not in child
+    # skip-identical keeps the bundle's ids, so an external link is kept as it is
+    other = new_engine()
+    assert do_import(other, export_bytes(source, [C_RUN])).ok
+    assert root_attrs(other, C_RUN)[A.RUN_PARENT_RUN_ID] == P_RUN
+    assert A.IMPORT_ORIGINAL_PARENT_RUN_ID not in root_attrs(other, C_RUN)
 
 
 def test_import_replace_needs_delete_permission(engine: Engine, source: Engine) -> None:

@@ -77,6 +77,8 @@ PROTECTED = frozenset(
         A.IMPORT_BUNDLE_ID,
         A.IMPORT_IMPORTED_AT,
         A.IMPORT_ORIGINAL_RUN_ID,
+        A.IMPORT_ORIGINAL_PARENT_RUN_ID,
+        A.IMPORT_ORIGINAL_REPLAY_SOURCE_RUN,
     }
 )
 """Attributes no rule touches: ids, kinds, names (replay matches steps by them), counts,

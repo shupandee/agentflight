@@ -15,7 +15,7 @@ an importer recomputes it.
 
 ``content_sha256`` is a sha256 over the canonical JSON (sorted keys, no spaces, integral
 floats written as integers) of the run object without ``last_seen_ns``, then of each
-event with the three import provenance attributes (:data:`HASH_IGNORED_ATTRIBUTES`) left
+event with the import provenance attributes (:data:`HASH_IGNORED_ATTRIBUTES`) left
 out, one per line, in
 ``(start_time_ns, span_id)`` order. It is the same for a run stored in SQLite or Postgres
 (JSONB doesn't keep key order, hence the sorting, and keeps numbers as exact decimals,
@@ -53,6 +53,8 @@ HASH_IGNORED_ATTRIBUTES = frozenset(
         "agentflight.import.bundle_id",
         "agentflight.import.imported_at_ns",
         "agentflight.import.original_run_id",
+        "agentflight.import.original_parent_run_id",
+        "agentflight.import.original_replay_source_run",
     }
 )
 """The provenance attributes an importer writes (``agentflight.attributes.IMPORT_*``);

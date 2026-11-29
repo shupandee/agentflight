@@ -102,12 +102,17 @@ All notable changes to AgentFlight. The HTTP API is versioned by its `/v1` prefi
     bundle's map), and the run's hash is taken after it, so a second import is
     `unchanged`.
   - A run id already stored: `--on-conflict skip-identical` (default; different content is
-    a `conflict`, not written, with both hashes in the report), `replace`, `remap` (every
-    run of the bundle gets a new id keyed on its id and `content_sha256`, not the bundle:
-    the same run with the same content is one copy from any bundle; changed content is a
-    second copy) or `fail`.
-  - A span id already stored under another run (not a copy of the same run) refuses the
-    run; events are never overwritten. The check runs in the run's write transaction,
+    a `conflict`, not written, with both hashes in the report; over HTTP only for a key
+    that also has `read`, an import-only key gets `stored with different content`),
+    `replace`, `remap` (every run of the bundle gets a new id keyed on its id and
+    `content_sha256`, not the bundle: the same run with the same content is one copy from
+    any bundle; changed content is a second copy) or `fail`. With `remap`, a parent run or
+    replay source outside the bundle is cleared in the copy (it could name an unrelated
+    local run) and kept in `agentflight.import.original_parent_run_id` /
+    `agentflight.import.original_replay_source_run`.
+  - A span id already stored under another run refuses the run, unless that run is a
+    copy of the same run and the stored span is the same span (parent span, kind, name,
+    start time); events are never overwritten. The check runs in the run's write transaction,
     after the insert (Postgres imports also take an advisory lock). Runs with a NUL
     character are refused on Postgres.
   - One import at a time per server process: a second `POST /v1/import` gets `429` with
@@ -117,7 +122,8 @@ All notable changes to AgentFlight. The HTTP API is versioned by its `/v1` prefi
     imported, unchanged, remapped, replaced, conflict, refused, failed or skipped, with a
     reason. CLI exit 1 (HTTP `409`) when some run isn't stored.
   - Provenance attributes `agentflight.import.bundle_id`, `agentflight.import.imported_at_ns`
-    and (remapped runs) `agentflight.import.original_run_id` are added to the run span,
+    and (remapped runs) `agentflight.import.original_run_id` (plus the two
+    `original_*` link keys above when set) are added to the run span,
     protected from redaction and left out of `content_sha256`. Any `agentflight.import.*`
     found in a bundle is discarded. No migration.
 - **`POST /v1/spans` responses gain `stripped_attributes` (additive):** ingest (also OTLP)
@@ -173,9 +179,11 @@ All notable changes to AgentFlight. The HTTP API is versioned by its `/v1` prefi
   package metadata declares `license = "Apache-2.0"`. Releases up to and including 0.3.0
   were published under MIT.
 
-- **Bundle format (unstable until 0.4.0):** `content_sha256` now leaves out only the three
-  named import provenance attributes, not every `agentflight.import.*` key. Bundles
-  written before with other `agentflight.import.*` keys hash differently.
+- **Bundle format (unstable until 0.4.0):** `content_sha256` now leaves out only the
+  named import provenance attributes (`bundle_id`, `imported_at_ns`, `original_run_id`,
+  and the new `original_parent_run_id` and `original_replay_source_run`), not every
+  `agentflight.import.*` key. Bundles written before with other `agentflight.import.*`
+  keys hash differently.
 
 - The viewer's security headers are added by a plain ASGI middleware instead of
   `@app.middleware("http")`, which ended a failed streamed response cleanly; an aborted
