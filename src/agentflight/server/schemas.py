@@ -38,6 +38,9 @@ class IngestResponse(BaseModel):
     # null when rejected is 0, and never contains attribute values.
     rejected: int = 0
     error_message: str | None = None
+    # Client-sent agentflight.import.* span attributes removed before storing (import
+    # provenance is written only by the server's importer). Always present.
+    stripped_attributes: int = 0
 
 
 class EventOut(BaseModel):

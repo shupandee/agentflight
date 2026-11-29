@@ -6,8 +6,9 @@ The bundle is read twice:
 
 1. **Validate**, writing nothing: the whole bundle is read with the size caps (decompressed
    bytes, line length, run count), its format, every run's ``content_sha256`` and the
-   file's ``sha256`` checked, and each run checked against its own events (the run line
-   must be what ingest would derive from them) and against the target's span limits. A
+   file's ``sha256`` checked, each run's fields recomputed from its own events as ingest
+   would derive them (differences from the run line are reported, not refused), and every
+   event checked against the target's span limits. A
    bundle that fails here (truncated, corrupt, too large, a newer ``schema_version``) is
    refused and **nothing is written**. A run that fails here is refused alone.
 2. **Import**, one transaction per run: the run's events get the target's redaction
@@ -16,9 +17,10 @@ The bundle is read twice:
    the same bundle into a server with a policy compares like with like. Then, against the
    stored run of the same id: ``unchanged`` if equal, else ``--on-conflict`` decides. Run
    totals, event columns and the run's fields are recomputed from the events; nothing
-   derived is taken from the bundle. A span id already stored under another run (not a
-   copy of the same run) refuses the run. Before commit the stored copy is read back and
-   its hash compared.
+   derived is taken from the bundle, and any ``agentflight.import.*`` in it is replaced
+   by this import's provenance. A span id already stored under another run (not a copy
+   of the same run) refuses the run, checked inside the write transaction after the
+   insert. Before commit the stored copy is read back and its hash compared.
 
 A run is committed only after the reader has checked its ``content_sha256`` (at the next
 run line or the end record); pass 1 has already checked the file hash. Input that can't be
@@ -38,7 +40,7 @@ from pathlib import Path
 from typing import IO, Any
 
 from pydantic import ValidationError
-from sqlalchemy import delete, insert, select
+from sqlalchemy import delete, func, insert, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -53,6 +55,7 @@ from agentflight.server.settings import Settings
 ON_CONFLICT = ("skip-identical", "remap", "replace", "fail")
 DEFAULT_ON_CONFLICT = "skip-identical"
 REMAP_PREFIX = "agentflight-import:"
+IMPORT_LOCK_KEY = 0x41466C7449  # pg_advisory_xact_lock key for import writes ("AFltI")
 
 # Per-run outcomes. The first four mean the bundle's run is in the database.
 IMPORTED = "imported"
@@ -92,6 +95,9 @@ class RunOutcome:
     stored_id: str | None = None  # the id in this database (differs when remapped)
     events: int = 0
     content_sha256: str | None = None  # after the target policy (what is or would be stored)
+    # run-line fields that disagreed with the values recomputed from the run's events
+    # (which are what is stored): {"field", "bundle", "recomputed"}
+    adjustments: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -101,6 +107,7 @@ class RunOutcome:
             "stored_id": self.stored_id,
             "events": self.events,
             "content_sha256": self.content_sha256,
+            "adjustments": self.adjustments,
         }
 
 
@@ -192,9 +199,14 @@ def _too_big(max_bytes: int) -> str:
 # --- ids, hashes, derived fields ---------------------------------------------------------------
 
 
-def remapped_id(bundle_id: str, run_id: str) -> str:
-    """The deterministic id a run gets with ``--on-conflict remap``."""
-    return hashlib.sha256(f"{REMAP_PREFIX}{bundle_id}:{run_id}".encode()).hexdigest()[:32]
+def remapped_id(run_id: str, content_sha256: str) -> str:
+    """The id a run gets with ``--on-conflict remap``: keyed on the run's id and its
+    ``content_sha256`` in the bundle, not on the bundle. The same run with the same
+    content gets the same id from any bundle (so importing it again is ``unchanged``,
+    never a second copy); a run whose content changed (it kept recording, or was exported
+    with a different export-time policy) gets a different id, a second copy."""
+    key = f"{REMAP_PREFIX}{run_id}:{content_sha256}"
+    return hashlib.sha256(key.encode()).hexdigest()[:32]
 
 
 def stored_hash(session: Session, run_id: str) -> str | None:
@@ -252,16 +264,27 @@ def derive_run(run_id: str, root: dict[str, Any] | None) -> dict[str, Any]:
     }
 
 
-def _start_ok(start: int | None, root: dict[str, Any] | None, starts: set[int]) -> bool:
-    """Whether ``start`` is a start time ingest could have stored: the root span's (or a
-    span that started earlier and arrived after it), or without a root the earliest span."""
+def _start(start: int | None, root: dict[str, Any] | None, starts: set[int]) -> int | None:
+    """The run's start time: the run line's when ingest could have stored it (the root
+    span's, or a span that started earlier and arrived after it; without a root the
+    earliest span), else the root span's start (without a root, the earliest span's)."""
     if not starts:
-        return start is None
+        return None
     if root is None:
-        return start == min(starts)
-    return start == root["start_time_ns"] or (
+        return min(starts)
+    if start == root["start_time_ns"] or (
         start is not None and start < root["start_time_ns"] and start in starts
-    )
+    ):
+        return start
+    return int(root["start_time_ns"])
+
+
+def strip_import_attributes(attributes: dict[str, Any]) -> dict[str, Any]:
+    """``attributes`` without any ``agentflight.import.*`` key: a bundle's provenance is
+    discarded, and the importer writes its own."""
+    if any(k.startswith(A.IMPORT_PREFIX) for k in attributes):
+        return {k: v for k, v in attributes.items() if not k.startswith(A.IMPORT_PREFIX)}
+    return attributes
 
 
 def _validation_reason(span_id: str, exc: ValidationError) -> str:
@@ -326,6 +349,10 @@ class _Checked:
     event_count: int
     content_sha256: str
     problem: str | None = None
+    # recomputed from the events (pass 1)
+    root_span_id: str | None = None
+    start_time_ns: int | None = None
+    adjustments: list[dict[str, Any]] = field(default_factory=list)
 
 
 class _RunCheck:
@@ -333,7 +360,11 @@ class _RunCheck:
 
     def __init__(self, run: dict[str, Any], settings: Settings) -> None:
         self.run, self.settings = run, settings
-        self.root: dict[str, Any] | None = None
+        self.named: dict[str, Any] | None = None  # the event the run line names as root
+        self.first_run_span: dict[str, Any] | None = None
+        self.root: dict[str, Any] | None = None  # the root, recomputed (finish)
+        self.start: int | None = None  # the start time, recomputed (finish)
+        self.adjustments: list[dict[str, Any]] = []
         self.starts: set[int] = set()
         self.spans: set[str] = set()
         self.problem: str | None = None
@@ -364,23 +395,29 @@ class _RunCheck:
             self.problem = f"span {span_id}: kind doesn't match its {A.KIND} attribute"
             return
         if span_id == self.run["root_span_id"]:
-            self.root = event
+            self.named = event
+        if self.first_run_span is None and event["kind"] == A.RUN:
+            self.first_run_span = event
 
     def finish(self) -> str | None:
+        """The problem that refuses the run, or None; then sets the recomputed root,
+        start and the run-line fields that disagree with them (``adjustments``)."""
         if self.problem is not None:
             return self.problem
         run = self.run
-        if run["root_span_id"] is not None:
-            if self.root is None:
-                return f"root span {run['root_span_id']} isn't among its events"
-            if self.root["kind"] != A.RUN and self.root["parent_span_id"] is not None:
-                return f"root span {run['root_span_id']} is neither a run span nor a root"
+        # The root: the span the run line names, if it can be one (a run span, or a span
+        # without a parent: an OpenTelemetry root); else the run's first run span.
+        named = self.named
+        if named is not None and (named["kind"] == A.RUN or named["parent_span_id"] is None):
+            self.root = named
+        else:
+            self.root = self.first_run_span
         derived = derive_run(run["id"], self.root)
+        self.start = _start(run["start_time_ns"], self.root, self.starts)
+        derived["start_time_ns"] = self.start
         for key, value in derived.items():
             if bundle.normalize(run[key]) != bundle.normalize(value):
-                return f"the run line's {key} doesn't match its events"
-        if not _start_ok(run["start_time_ns"], self.root, self.starts):
-            return "the run line's start_time_ns doesn't match its events"
+                self.adjustments.append({"field": key, "bundle": run[key], "recomputed": value})
         return None
 
 
@@ -437,7 +474,7 @@ class Import:
                         header = doc
                     elif record.type == "run":
                         if check is not None:
-                            checked[-1].problem = check.finish()
+                            self._finish_check(checked[-1], check)
                         if len(checked) >= self.limits.max_runs:
                             raise ImportRefused(
                                 f"bundle has more than {self.limits.max_runs:,} runs, the "
@@ -453,7 +490,7 @@ class Import:
                         check.event(doc["event"])
                     else:
                         if check is not None:
-                            checked[-1].problem = check.finish()
+                            self._finish_check(checked[-1], check)
                         file_sha = doc["sha256"]
         except bundle.BundleTooLarge as exc:
             raise ImportRefused(str(exc), too_large=True) from exc
@@ -461,15 +498,25 @@ class Import:
             raise ImportRefused(str(exc)) from exc
         return header, checked, file_sha
 
+    @staticmethod
+    def _finish_check(checked: _Checked, check: _RunCheck) -> None:
+        checked.problem = check.finish()
+        checked.root_span_id = check.root["span_id"] if check.root is not None else None
+        checked.start_time_ns = check.start
+        checked.adjustments = check.adjustments
+
     # pass 2
 
     def run(self) -> ImportReport:
         header, checked, file_sha = self.validate()
         bundle_id = header["bundle_id"]
         report = ImportReport(bundle_id, self.on_conflict, self.dry_run)
-        report.runs = [RunOutcome(c.run["id"], events=c.event_count) for c in checked]
+        report.runs = [
+            RunOutcome(c.run["id"], events=c.event_count, adjustments=c.adjustments)
+            for c in checked
+        ]
         id_map = (
-            {c.run["id"]: remapped_id(bundle_id, c.run["id"]) for c in checked}
+            {c.run["id"]: remapped_id(c.run["id"], c.content_sha256) for c in checked}
             if self.on_conflict == "remap"
             else {}
         )
@@ -525,7 +572,7 @@ class Import:
                         if expected.problem is not None:
                             outcome.status, outcome.reason = REFUSED, expected.problem
                             continue
-                        pending = writer.start(doc["run"])
+                        pending = writer.start(doc["run"], expected)
                     elif record.type == "event" and pending is not None:
                         writer.event(pending, record.data["event"])
                     elif record.type == "end" and record.data["sha256"] != file_sha:
@@ -548,6 +595,7 @@ class _PendingRun:
     """A run of pass 2 between its run line and the next record."""
 
     run: dict[str, Any]  # the bundle's run line object
+    checked: _Checked  # pass 1's result for it (the recomputed root and start)
     stored_id: str
     spool: export.Spool
     root: dict[str, Any] | None = None
@@ -567,25 +615,28 @@ class _Writer:
         self.id_map = id_map
         self.postgres = False
 
-    def start(self, run: dict[str, Any]) -> _PendingRun:
+    def start(self, run: dict[str, Any], checked: _Checked) -> _PendingRun:
         # a run's processed events are spooled (bounded: at most twice the bundle cap, as
         # markers can be longer than what they replace) between reading and writing
         cap = 2 * self.job.limits.max_bytes
         stored_id = self.id_map.get(run["id"], run["id"])
-        return _PendingRun(run, stored_id, export.Spool(memory=export.SPOOL_MEMORY, cap=cap))
+        spool = export.Spool(memory=export.SPOOL_MEMORY, cap=cap)
+        return _PendingRun(run, checked, stored_id, spool)
 
     def _provenance(self, pending: _PendingRun, attributes: dict[str, Any]) -> None:
         attributes[A.IMPORT_BUNDLE_ID] = self.bundle_id
         attributes[A.IMPORT_IMPORTED_AT] = self.job.now_ns()
         if pending.stored_id != pending.run["id"]:
-            attributes.setdefault(A.IMPORT_ORIGINAL_RUN_ID, pending.run["id"])
+            attributes[A.IMPORT_ORIGINAL_RUN_ID] = pending.run["id"]
         pending.marked = True
 
     def event(self, pending: _PendingRun, event: dict[str, Any]) -> None:
         if pending.problem is not None:
             return
-        attributes = dict(event["attributes"])
-        is_root = event["span_id"] == pending.run["root_span_id"]
+        # a bundle's agentflight.import.* is discarded; this import writes its own
+        attributes = dict(strip_import_attributes(event["attributes"]))
+        root_id = pending.checked.root_span_id
+        is_root = event["span_id"] == root_id
         if is_root and self.id_map:
             for key in (A.RUN_PARENT_RUN_ID, A.REPLAY_SOURCE_RUN):
                 value = attributes.get(key)
@@ -600,7 +651,7 @@ class _Writer:
             except export.ExportError:
                 pending.rejected.append(event["span_id"])
                 return
-        if is_root or (pending.run["root_span_id"] is None and not pending.marked):
+        if is_root or (root_id is None and not pending.marked):
             attributes = dict(event["attributes"])
             self._provenance(pending, attributes)
             event = {**event, "attributes": attributes}
@@ -637,7 +688,7 @@ class _Writer:
         return {
             "id": pending.stored_id,
             **derived,
-            "start_time_ns": run["start_time_ns"],
+            "start_time_ns": pending.checked.start_time_ns,
             "last_seen_ns": last_seen,
         }
 
@@ -663,12 +714,9 @@ class _Writer:
     def _span_clash(
         self, session: Session, pending: _PendingRun, row: dict[str, Any]
     ) -> str | None:
-        """A span id of this run stored under another run that isn't a copy of it."""
-        mine = row["id"]  # this run's lineage: the run it is a copy of, or itself
-        if pending.root is not None:
-            original = pending.root["attributes"].get(A.IMPORT_ORIGINAL_RUN_ID)
-            if isinstance(original, str):
-                mine = original
+        """A span id of this run stored under another run that isn't a copy of it. Runs
+        inside the run's write transaction, after its events are inserted."""
+        mine = pending.run["id"]  # this run's lineage: its id in the bundle (before remap)
         lineage: dict[str, str] = {}
         for chunk in service._chunks(pending.spans):
             clashes = session.execute(
@@ -730,10 +778,6 @@ class _Writer:
                 )
                 return False
             replace = True
-        clash = self._span_clash(session, pending, row)
-        if clash is not None:
-            outcome.status, outcome.reason = REFUSED, clash
-            return False
         if replace:
             status = REPLACED
         elif pending.stored_id != pending.run["id"]:
@@ -741,10 +785,18 @@ class _Writer:
         else:
             status = IMPORTED
         if job.dry_run:
+            clash = self._span_clash(session, pending, row)
+            if clash is not None:
+                outcome.status, outcome.reason = REFUSED, clash
+                return False
             outcome.status = status
             outcome.reason = "dry run: nothing written"
             return False
         try:
+            if self.postgres:
+                # imports write one at a time across processes (CLI and servers), so the
+                # span-id check below can't race another import's insert
+                session.execute(select(func.pg_advisory_xact_lock(IMPORT_LOCK_KEY)))
             if replace:
                 session.execute(delete(Event).where(Event.run_id == row["id"]))
                 session.execute(delete(Run).where(Run.id == row["id"]))
@@ -780,6 +832,12 @@ class _Writer:
             if rows:
                 session.execute(insert(Event), rows)
             session.flush()
+            # The span-id check runs here, in the same transaction as the write and after
+            # it: on SQLite this transaction holds the write lock from its first insert,
+            # on Postgres the advisory lock keeps other imports out until commit.
+            clash = self._span_clash(session, pending, row)
+            if clash is not None:
+                raise _Clash(clash)
             service.recompute_totals(session, [row["id"]])
             session.flush()
             # read the stored copy back and compare before committing
@@ -787,6 +845,10 @@ class _Writer:
                 raise _Mismatch()
             if not job.atomic:
                 session.commit()
+        except _Clash as exc:
+            session.rollback()
+            outcome.status, outcome.reason = REFUSED, str(exc)
+            return job.atomic
         except _Mismatch:
             session.rollback()
             outcome.status = FAILED
@@ -803,6 +865,10 @@ class _Writer:
 
 
 class _Mismatch(Exception):
+    pass
+
+
+class _Clash(Exception):
     pass
 
 

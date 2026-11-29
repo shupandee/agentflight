@@ -68,7 +68,9 @@ REPLAY_STEP = "agentflight.replay.step"  # on llm/tool spans: step index in the 
 REPLAY_SOURCE = "agentflight.replay.source"
 
 # Import provenance, written by the server on the root span of an imported run (see
-# agentflight-server import). Never redacted, never part of a bundle's content_sha256.
+# agentflight-server import). Never redacted, never part of a bundle's content_sha256
+# (bundle.HASH_IGNORED_ATTRIBUTES). Ingest strips any agentflight.import.* a client sends,
+# and import replaces any found in a bundle.
 IMPORT_PREFIX = "agentflight.import."
 IMPORT_BUNDLE_ID = "agentflight.import.bundle_id"  # the bundle it came from
 IMPORT_IMPORTED_AT = "agentflight.import.imported_at_ns"  # server clock, ns

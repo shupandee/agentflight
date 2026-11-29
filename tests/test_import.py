@@ -8,6 +8,7 @@ import io
 import json
 import os
 import tempfile
+import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -21,7 +22,7 @@ import agentflight
 from agentflight import attributes as A
 from agentflight import bundle, redaction
 from agentflight.replayer import Recording, RedactedInputError
-from agentflight.server import create_app, importer, service
+from agentflight.server import create_app, export, importer, service
 from agentflight.server.cli import main
 from agentflight.server.db import make_engine, session_factory
 from agentflight.server.models import Base, Event, Run
@@ -127,6 +128,10 @@ def root_attrs(engine: Engine, run_id: str) -> dict[str, Any]:
         event = session.get(Event, (run.root_span_id, run_id))
         assert event is not None
         return dict(event.attributes)
+
+
+def run_hashes(data: bytes) -> dict[str, str]:
+    return {d["run"]["id"]: d["content_sha256"] for d in lines(data) if d["type"] == "run"}
 
 
 def rewrite(data: bytes, change: Any) -> bytes:
@@ -259,10 +264,11 @@ def test_import_remap_is_deterministic_and_rewrites_parent_and_replay_source(
 ) -> None:
     data = family(source)
     bundle_id = lines(data)[0]["bundle_id"]
-    new = {r: importer.remapped_id(bundle_id, r) for r in (P_RUN, C_RUN, R_RUN)}
+    hashes = run_hashes(data)
+    new = {r: importer.remapped_id(r, hashes[r]) for r in (P_RUN, C_RUN, R_RUN)}
     assert (
         new[P_RUN]
-        == hashlib.sha256(f"agentflight-import:{bundle_id}:{P_RUN}".encode()).hexdigest()[:32]
+        == hashlib.sha256(f"agentflight-import:{P_RUN}:{hashes[P_RUN]}".encode()).hexdigest()[:32]
     )
     report = do_import(engine, data, on_conflict="remap")
     assert set(statuses(report).values()) == {importer.REMAPPED}
@@ -285,12 +291,13 @@ def test_import_remap_leaves_external_references(engine: Engine, source: Engine)
     store(source, C_RUN, ["child"], **{A.RUN_PARENT_RUN_ID: X_RUN})
     store(source, R_RUN, ["one"], **{A.REPLAY_SOURCE_RUN: X_RUN})
     data = export_bytes(source, [C_RUN, R_RUN])
-    report = do_import(engine, data, on_conflict="remap")
-    new_c = importer.remapped_id(report.bundle_id, C_RUN)
+    assert do_import(engine, data, on_conflict="remap").ok
+    hashes = run_hashes(data)
+    new_c = importer.remapped_id(C_RUN, hashes[C_RUN])
     with session_factory(engine)() as session:
         assert session.get(Run, new_c).parent_run_id == X_RUN  # type: ignore[union-attr]
     assert root_attrs(engine, new_c)[A.RUN_PARENT_RUN_ID] == X_RUN
-    new_r = importer.remapped_id(report.bundle_id, R_RUN)
+    new_r = importer.remapped_id(R_RUN, hashes[R_RUN])
     assert root_attrs(engine, new_r)[A.REPLAY_SOURCE_RUN] == X_RUN
 
 
@@ -348,6 +355,31 @@ def test_import_same_bundle_twice_with_target_policy_is_unchanged(
     assert CANARY.encode() not in stored
     assert first.json()["runs"][0]["content_sha256"] == hash_of(engine, P_RUN)
     assert hash_of(engine, P_RUN) != lines(data)[1]["content_sha256"]  # redacted copy
+
+
+def test_import_remap_is_keyed_on_run_id_and_content_not_the_bundle(
+    engine: Engine, source: Engine
+) -> None:
+    """The same run exported in two bundles and imported twice with remap is one copy;
+    once it has changed (it kept recording), it is a second copy, as documented."""
+    store(source, P_RUN, ["one", "two"])
+    first = export_bytes(source, [P_RUN])
+    second = export_bytes(source, [P_RUN])
+    assert lines(first)[0]["bundle_id"] != lines(second)[0]["bundle_id"]
+    a = do_import(engine, first, on_conflict="remap")
+    b = do_import(engine, second, on_conflict="remap")
+    assert statuses(a) == {P_RUN: importer.REMAPPED}
+    assert statuses(b) == {P_RUN: importer.UNCHANGED}
+    assert a.runs[0].stored_id == b.runs[0].stored_id
+    assert run_ids(engine) == {a.runs[0].stored_id}
+    extra = run_spans(P_RUN, ["three"])[1]
+    extra["span_id"] = P_RUN[:8] + "0000abcd"
+    with session_factory(source)() as session:  # the run grew on the source
+        service.ingest_spans(session, [SpanIn(**extra)])
+    c = do_import(engine, export_bytes(source, [P_RUN]), on_conflict="remap")
+    assert statuses(c) == {P_RUN: importer.REMAPPED}
+    assert c.runs[0].stored_id not in (None, a.runs[0].stored_id)
+    assert len(run_ids(engine)) == 2
 
 
 def test_import_remapped_id_existing_with_different_content_is_conflict(
@@ -709,7 +741,11 @@ def test_a_remapped_copy_may_share_span_ids_with_its_original(
 
 
 def test_import_never_trusts_the_run_line(engine: Engine, source: Engine) -> None:
+    """A run line that disagrees with its events doesn't refuse the run: the values
+    recomputed from the events are stored, and the report lists each difference."""
     data = family(source)
+    with session_factory(source)() as session:
+        truth = export.run_row(session.get(Run, P_RUN))  # type: ignore[arg-type]
 
     def lie(field: str, value: Any) -> Any:
         def change(doc: dict[str, Any]) -> None:
@@ -729,9 +765,18 @@ def test_import_never_trusts_the_run_line(engine: Engine, source: Engine) -> Non
     ]:
         report = do_import(engine, rewrite(data, lie(field, value)), dry_run=True)
         by_id = {r.run_id: r for r in report.runs}
-        assert by_id[P_RUN].status == importer.REFUSED, field
-        assert f"run line's {field} doesn't match its events" in str(by_id[P_RUN].reason)
-        assert by_id[C_RUN].status == importer.IMPORTED
+        assert by_id[P_RUN].status == importer.IMPORTED, field
+        assert by_id[P_RUN].adjustments == [
+            {"field": field, "bundle": value, "recomputed": truth[field]}
+        ]
+        assert by_id[C_RUN].status == importer.IMPORTED and by_id[C_RUN].adjustments == []
+
+    # written: the recomputed values are stored, the same as importing the true line
+    report = do_import(engine, rewrite(data, lie("status", "error")))
+    assert report.ok and report.to_dict()["runs"][0]["adjustments"][0]["field"] == "status"
+    with session_factory(engine)() as session:
+        assert export.run_row(session.get(Run, P_RUN))["status"] == truth["status"]  # type: ignore[arg-type]
+    assert hash_of(engine, P_RUN) == run_hashes(data)[P_RUN]
 
     def kind_lie(doc: dict[str, Any]) -> None:
         if doc["type"] == "event" and doc["event"]["kind"] == A.TOOL:
@@ -740,6 +785,52 @@ def test_import_never_trusts_the_run_line(engine: Engine, source: Engine) -> Non
     report = do_import(engine, rewrite(data, kind_lie), dry_run=True)
     assert all(r.status == importer.REFUSED for r in report.runs)
     assert "kind doesn't match" in str(report.runs[0].reason)
+
+
+def test_import_abandoned_run_uses_recomputed_values_and_reports_diff(
+    engine: Engine, source: Engine
+) -> None:
+    """An abandoned run (still running, not seen for long) imports as such; a bundle whose
+    run line carries a time-derived status ("abandoned") or a status a different
+    derivation gave ("unknown") is imported with the recomputed one, and the report says
+    so."""
+    spans_ = run_spans(P_RUN, ["one"])
+    spans_[0]["end_time_ns"] = None  # the run span never ended
+    with session_factory(source)() as session:
+        service.ingest_spans(session, [SpanIn(**s) for s in spans_])
+        run = session.get(Run, P_RUN)
+        assert run is not None
+        run.last_seen_ns = 1_000_000_000  # 1970: long abandoned
+        session.commit()
+    data = export_bytes(source, [P_RUN])
+    assert lines(data)[1]["run"]["status"] == "running"
+    report = do_import(engine, data)
+    assert statuses(report) == {P_RUN: importer.IMPORTED}
+    assert report.runs[0].adjustments == []
+    settings = Settings(auth_disabled=True)
+    with session_factory(engine)() as session:
+        stored = session.get(Run, P_RUN)
+        assert stored is not None and stored.last_seen_ns == 1_000_000_000
+        cutoff = settings.abandoned_before_ns(time.time_ns())
+        assert service.shown_status(stored, cutoff) == "abandoned"
+
+    for status in ("abandoned", "unknown"):
+
+        def say(doc: dict[str, Any], status: str = status) -> None:
+            if doc["type"] == "run":
+                doc["run"]["status"] = status
+
+        other = new_engine()
+        try:
+            report = do_import(other, rewrite(data, say))
+            assert statuses(report) == {P_RUN: importer.IMPORTED}
+            assert report.runs[0].adjustments == [
+                {"field": "status", "bundle": status, "recomputed": "running"}
+            ]
+            with session_factory(other)() as session:
+                assert session.get(Run, P_RUN).status == "running"  # type: ignore[union-attr]
+        finally:
+            other.dispose()
 
 
 def test_import_one_transaction_per_run(
@@ -866,3 +957,288 @@ def test_import_api_report(engine: Engine, source: Engine) -> None:
         assert body["bundle_id"] == lines(data)[0]["bundle_id"]
         assert post(c, data, on_conflict="nope").status_code == 422
         assert post(c, b"not a bundle\n").status_code == 400
+
+
+# --- review 2: provenance keys, the upload spill, 503 and one import at a time -------------
+
+
+def test_ingest_strips_client_sent_import_attributes(engine: Engine) -> None:
+    c = TestClient(create_app(engine, Settings(auth_disabled=True)))
+    forged = run_spans(P_RUN, ["one"])
+    forged[0]["attributes"].update(
+        {
+            A.IMPORT_BUNDLE_ID: "forged",
+            A.IMPORT_ORIGINAL_RUN_ID: X_RUN,
+            "agentflight.import.anything": "a secret past redaction",
+        }
+    )
+    forged[1]["attributes"][A.IMPORT_IMPORTED_AT] = 1
+    resp = c.post("/v1/spans", json={"spans": forged})
+    assert resp.status_code == 202
+    assert resp.json()["stripped_attributes"] == 4
+    assert resp.json()["accepted"] == len(forged)
+    with session_factory(engine)() as session:
+        for event in session.scalars(select(Event).where(Event.run_id == P_RUN)):
+            assert not any(k.startswith("agentflight.import.") for k in event.attributes)
+    clean = c.post("/v1/spans", json={"spans": run_spans(C_RUN, ["two"])})
+    assert clean.json()["stripped_attributes"] == 0
+    otlp_body = {
+        "resourceSpans": [
+            {
+                "scopeSpans": [
+                    {
+                        "spans": [
+                            {
+                                "traceId": R_RUN,
+                                "spanId": "2" * 16,
+                                "name": "otlp root",
+                                "startTimeUnixNano": "100",
+                                "endTimeUnixNano": "200",
+                                "attributes": [
+                                    {
+                                        "key": A.IMPORT_BUNDLE_ID,
+                                        "value": {"stringValue": "forged"},
+                                    },
+                                    {"key": "keep", "value": {"stringValue": "me"}},
+                                ],
+                            }
+                        ]
+                    }
+                ]
+            }
+        ]
+    }
+    assert c.post("/v1/traces", json=otlp_body).status_code == 200
+    attrs = root_attrs(engine, R_RUN)
+    assert A.IMPORT_BUNDLE_ID not in attrs and attrs["keep"] == "me"
+
+
+def test_import_discards_import_attributes_found_in_a_bundle(
+    engine: Engine, source: Engine
+) -> None:
+    store(source, P_RUN, ["one", "two"])
+    data = export_bytes(source, [P_RUN])
+
+    def forge(doc: dict[str, Any]) -> None:
+        if doc["type"] == "event":
+            doc["event"]["attributes"].update(
+                {
+                    A.IMPORT_BUNDLE_ID: "forged",
+                    A.IMPORT_ORIGINAL_RUN_ID: X_RUN,
+                    "agentflight.import.other": "x",
+                }
+            )
+
+    forged = rewrite(data, forge)
+    report = do_import(engine, forged)
+    assert statuses(report) == {P_RUN: importer.IMPORTED}
+    with session_factory(engine)() as session:
+        events = list(session.scalars(select(Event).where(Event.run_id == P_RUN)))
+    for event in events:
+        mine = {k: v for k, v in event.attributes.items() if k.startswith("agentflight.import.")}
+        if event.kind == A.RUN:  # only what this import wrote
+            assert set(mine) == {A.IMPORT_BUNDLE_ID, A.IMPORT_IMPORTED_AT}
+            assert mine[A.IMPORT_BUNDLE_ID] == report.bundle_id
+            assert isinstance(mine[A.IMPORT_IMPORTED_AT], int)
+        else:
+            assert mine == {}
+    # "agentflight.import.other" was part of the bundle's content hash, the three named
+    # keys weren't: the stored copy hashes like the bundle without "other"
+    assert hash_of(engine, P_RUN) == run_hashes(data)[P_RUN]
+    assert run_hashes(forged)[P_RUN] != run_hashes(data)[P_RUN]
+
+
+@pytest.fixture
+def upload_spill(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> list[Any]:
+    """Spill files opened for an import's input (stdin, the HTTP body), in tmp_path/tmp."""
+    tmp = tmp_path / "tmp"
+    tmp.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp))
+    opened: list[Any] = []
+    real = export.spill_file
+
+    def recording() -> Any:
+        fh = real()
+        opened.append(fh)
+        return fh
+
+    monkeypatch.setattr(export, "spill_file", recording)
+    return opened
+
+
+def test_import_upload_spill_is_owner_only_unnamed_bounded_and_removed(
+    engine: Engine, source: Engine, upload_spill: list[Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store(source, P_RUN, ["one", "two"])
+    data = export_bytes(source, [P_RUN])
+    tmp = Path(tempfile.gettempdir())
+    seen: list[tuple[int, int]] = []
+    real_import = importer.import_bundle
+
+    def inspecting(sessions: Any, src: importer.Source, **kw: Any) -> Any:
+        assert isinstance(src, importer.SpooledSource)  # held between pass 1 and pass 2
+        st = os.fstat(src.fh.fileno())
+        seen.append((st.st_mode & 0o777, st.st_nlink))
+        assert list(tmp.iterdir()) == []  # unnamed: nothing in the directory
+        return real_import(sessions, src, **kw)
+
+    monkeypatch.setattr(importer, "import_bundle", inspecting)
+    old = os.umask(0)  # even with a permissive umask
+    try:
+        with importer_app(engine, max_body_bytes=64 * 1024) as c:
+            assert post(c, data, dry_run="true").status_code == 200  # success
+            assert post(c, data[:-40]).status_code == 400  # refused (truncated)
+            big = data + b"\n" * (64 * 1024)
+            # bounded by AGENTFLIGHT_MAX_BODY_BYTES: refused from Content-Length before a
+            # spill file is opened, and counted while copying as well
+            assert post(c, big).status_code == 413
+
+            def boom(*a: Any, **k: Any) -> Any:
+                raise RuntimeError("the import crashed")
+
+            monkeypatch.setattr(importer, "import_bundle", boom)
+            c2 = TestClient(c.app, raise_server_exceptions=False)
+            assert post(c2, data).status_code == 500  # any failure
+    finally:
+        os.umask(old)
+    assert seen and all(s == (0o600, 0) for s in seen)
+    assert len(upload_spill) == 3 and all(fh.closed for fh in upload_spill)
+    assert list(tmp.iterdir()) == []
+    # the CLI's stdin copy: same file, bounded by --max-bytes, closed when refused
+    upload_spill.clear()
+    with pytest.raises(importer.ImportRefused, match="decompressed size cap"):
+        importer.SpooledSource.copy(io.BytesIO(data), max_bytes=100)
+    assert len(upload_spill) == 1 and upload_spill[0].closed
+
+
+def test_import_spill_file_does_not_outlive_a_crash(tmp_path: Path) -> None:
+    """The held upload is an unnamed file: a killed importer leaves nothing behind."""
+    import signal
+    import subprocess
+    import sys
+
+    tmp = tmp_path / "tmp"
+    tmp.mkdir()
+    code = (
+        "import io, os, sys, tempfile\n"
+        f"tempfile.tempdir = {str(tmp)!r}\n"
+        "from agentflight.server import importer\n"
+        "src = importer.SpooledSource.copy(io.BytesIO(b'x' * 100000), max_bytes=10**6)\n"
+        "print(os.readlink(f'/proc/self/fd/{src.fh.fileno()}'), flush=True)\n"
+        "sys.stdin.read()\n"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", code],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert proc.stdout is not None
+        target = proc.stdout.readline().strip()
+        assert target.endswith("(deleted)") or "#" in target  # O_TMPFILE or unlinked
+        assert list(tmp.iterdir()) == []
+    finally:
+        proc.send_signal(signal.SIGKILL)
+        proc.wait()
+    assert list(tmp.iterdir()) == []
+
+
+def test_ingest_returns_503_with_retry_after_when_sqlite_is_locked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sqlalchemy import event as sa_event
+
+    path = tmp_path / "locked.db"
+    engine = make_engine(f"sqlite:///{path}")
+    Base.metadata.create_all(engine)
+    sa_event.listen(engine, "connect", lambda conn, _r: conn.execute("PRAGMA busy_timeout = 100"))
+    c = TestClient(create_app(engine, Settings(auth_disabled=True)))
+    import sqlite3
+
+    holder = sqlite3.connect(path, isolation_level=None)
+    try:
+        holder.execute("BEGIN IMMEDIATE")  # another writer (an import) holds the lock
+        resp = c.post("/v1/spans", json={"spans": run_spans(P_RUN, ["one"])})
+        assert resp.status_code == 503
+        assert resp.headers["Retry-After"] == "2"
+        assert "locked" in resp.json()["detail"]
+    finally:
+        holder.execute("ROLLBACK")
+        holder.close()
+    assert c.post("/v1/spans", json={"spans": run_spans(P_RUN, ["one"])}).status_code == 202
+
+    def broken(*a: Any, **k: Any) -> Any:  # any other database error is still a 500
+        raise OperationalError("INSERT", {}, Exception("disk I/O error"))
+
+    monkeypatch.setattr(service, "ingest_spans", broken)
+    c500 = TestClient(c.app, raise_server_exceptions=False)
+    assert c500.post("/v1/spans", json={"spans": run_spans(C_RUN, ["x"])}).status_code == 500
+    engine.dispose()
+
+
+def test_one_import_at_a_time_second_gets_429(
+    engine: Engine, source: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    store(source, P_RUN, ["one"])
+    data = export_bytes(source, [P_RUN])
+    started, release = threading.Event(), threading.Event()
+    real_import = importer.import_bundle
+
+    def slow(*a: Any, **k: Any) -> Any:
+        started.set()
+        assert release.wait(10)
+        return real_import(*a, **k)
+
+    monkeypatch.setattr(importer, "import_bundle", slow)
+    with importer_app(engine) as c:
+        first: list[Any] = []
+        t = threading.Thread(target=lambda: first.append(post(c, data)))
+        t.start()
+        try:
+            assert started.wait(10)
+            second = post(c, data, dry_run="true")
+            assert second.status_code == 429
+            assert second.headers["Retry-After"] == "5"
+            assert "another import" in second.json()["detail"]
+        finally:
+            release.set()
+            t.join(10)
+        assert first[0].status_code == 200
+        monkeypatch.setattr(importer, "import_bundle", real_import)
+        assert post(c, data).status_code == 200  # free again (unchanged)
+
+
+def test_span_clash_check_runs_inside_the_write_transaction(engine: Engine, source: Engine) -> None:
+    from sqlalchemy import event as sa_event
+
+    store(source, P_RUN, ["one", "two"])
+    data = export_bytes(source, [P_RUN])
+    log: list[str] = []
+
+    def statement(conn: Any, cursor: Any, sql: str, *a: Any) -> None:
+        log.append(" ".join(sql.split())[:60])
+
+    sa_event.listen(engine, "before_cursor_execute", statement)
+    sa_event.listen(engine, "commit", lambda conn: log.append("COMMIT"))
+    sa_event.listen(engine, "rollback", lambda conn: log.append("ROLLBACK"))
+    try:
+        assert do_import(engine, data).ok
+    finally:
+        sa_event.remove(engine, "before_cursor_execute", statement)
+    first_write = next(i for i, s in enumerate(log) if s.startswith("INSERT INTO runs"))
+    clash = next(
+        i
+        for i, s in enumerate(log)
+        if s.startswith("SELECT events.span_id, events.run_id") and i > first_write
+    )
+    commit = log.index("COMMIT", first_write)
+    assert first_write < clash < commit
+    assert not {"COMMIT", "ROLLBACK"} & set(log[first_write:clash])
+    assert any(s.startswith("INSERT INTO events") for s in log[first_write:clash])
+    if PG:  # imports also exclude each other on Postgres until the commit
+        lock = next(i for i, s in enumerate(log) if "pg_advisory_xact_lock" in s)
+        assert lock < first_write
+        assert not {"COMMIT", "ROLLBACK"} & set(log[lock:first_write])

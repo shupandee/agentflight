@@ -519,9 +519,20 @@ def test_export_hash_ignores_last_seen_and_import_attributes(engine: Engine) -> 
         run.last_seen_ns = (run.last_seen_ns or 0) + 10**12
         root = session.get(Event, (sid(1), A_RUN))
         assert root is not None
-        root.attributes = {**root.attributes, "agentflight.import.bundle_id": "x"}
+        root.attributes = {
+            **root.attributes,
+            "agentflight.import.bundle_id": "x",
+            "agentflight.import.imported_at_ns": 1,
+            "agentflight.import.original_run_id": "y" * 32,
+        }
         session.commit()
     assert _content(engine, A_RUN)[0] == digest
+    with session_factory(engine)() as session:  # only those three, not the whole prefix
+        root = session.get(Event, (sid(1), A_RUN))
+        assert root is not None
+        root.attributes = {**root.attributes, "agentflight.import.other": "x"}
+        session.commit()
+    assert _content(engine, A_RUN)[0] != digest
     with session_factory(engine)() as session:
         root = session.get(Event, (sid(1), A_RUN))
         assert root is not None

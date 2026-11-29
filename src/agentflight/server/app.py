@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
+import threading
 import time
 from collections.abc import AsyncIterator, Iterator, Mapping
 from contextlib import asynccontextmanager
@@ -32,6 +33,9 @@ from agentflight.server.schemas import (
 )
 from agentflight.server.settings import Permission, Settings
 from agentflight.server.viewer import install_viewer
+
+DATABASE_LOCKED_RETRY_AFTER = "2"  # seconds
+IMPORT_BUSY_RETRY_AFTER = "5"  # seconds
 
 
 def get_session(request: Request) -> Iterator[Session]:
@@ -153,6 +157,8 @@ def create_app(engine: Engine | None = None, settings: Settings | None = None) -
     app.state.settings = settings
     app.state.redaction = policy
     app.state.diff_gate = diffing.DiffGate(settings.max_concurrent_diffs)
+    # one import at a time per server process; a second gets 429 (see import_bundle)
+    app.state.import_lock = threading.Lock()
 
     @app.exception_handler(RequestValidationError)
     async def validation_error(request: Request, exc: RequestValidationError) -> JSONResponse:
@@ -163,6 +169,24 @@ def create_app(engine: Engine | None = None, settings: Settings | None = None) -
             for e in exc.errors()[:20]
         ]
         return JSONResponse({"detail": detail}, status_code=422)
+
+    @app.exception_handler(OperationalError)
+    async def database_error(request: Request, exc: OperationalError) -> Response:
+        # SQLite allows one writer at a time: a write that waited out the busy timeout
+        # (another write, e.g. an import, held the lock) is retryable, so 503 with
+        # Retry-After, which the SDK retries or spools, rather than a 500.
+        if not service.is_database_locked(exc):
+            raise exc
+        logging.getLogger("agentflight").warning(
+            "%s %s: database is locked (busy timeout); answered 503",
+            request.method,
+            request.url.path,
+        )
+        return JSONResponse(
+            {"detail": "database is busy (locked by another write); retry later"},
+            status_code=503,
+            headers={"Retry-After": DATABASE_LOCKED_RETRY_AFTER},
+        )
 
     app.add_middleware(BodySizeLimit, max_bytes=settings.max_body_bytes)
     app.state.engine = engine or make_engine()
@@ -185,6 +209,7 @@ def create_app(engine: Engine | None = None, settings: Settings | None = None) -
     @app.post("/v1/spans", response_model=IngestResponse, status_code=202, dependencies=[CanIngest])
     def ingest(body: IngestRequest, session: SessionDep) -> IngestResponse:
         check_spans(body.spans, settings)
+        stripped = service.strip_import_attributes(body.spans)
         redacted = service.redact_spans(policy, body.spans, settings.max_attribute_chars)
         run_ids = service.ingest_spans(session, redacted.spans) if redacted.spans else []
         return IngestResponse(
@@ -192,6 +217,7 @@ def create_app(engine: Engine | None = None, settings: Settings | None = None) -
             runs=run_ids,
             rejected=len(redacted.rejected),
             error_message=_join_errors(redacted.rejected) if redacted.rejected else None,
+            stripped_attributes=stripped,
         )
 
     def store_otlp(body: bytes, fmt: str, encoding: str | None) -> otlp.Converted:
@@ -205,6 +231,11 @@ def create_app(engine: Engine | None = None, settings: Settings | None = None) -
                 f"{count} spans in one request; the limit is {settings.max_spans_per_batch}",
             )
         converted = otlp.convert(request, settings)
+        stripped = service.strip_import_attributes(converted.spans)
+        if stripped:  # OTLP's response has no place for it
+            logging.getLogger("agentflight").info(
+                "stripped %d client-sent agentflight.import.* attribute(s)", stripped
+            )
         if policy is not None and converted.spans:
             redacted = service.redact_spans(policy, converted.spans, settings.max_attribute_chars)
             for why in redacted.rejected:
@@ -449,7 +480,8 @@ def create_app(engine: Engine | None = None, settings: Settings | None = None) -
         AGENTFLIGHT_MAX_IMPORT_BYTES (decompressed) or AGENTFLIGHT_MAX_IMPORT_RUNS. Then
         one transaction per run, with the server's redaction policy applied. 200 with the
         report when every run is stored (imported, unchanged, remapped, replaced), 409
-        with the same report when some run isn't."""
+        with the same report when some run isn't. One import at a time per server
+        process: 429 with Retry-After while another runs."""
         if on_conflict == "replace":
             denied = authorize(request, Permission.DELETE)
             if denied is not None:
@@ -458,10 +490,34 @@ def create_app(engine: Engine | None = None, settings: Settings | None = None) -
                     detail=f"on_conflict=replace needs the delete permission ({denied.detail})",
                     headers=denied.headers,
                 )
+        if not app.state.import_lock.acquire(blocking=False):
+            raise HTTPException(
+                status_code=429,
+                detail="another import is running on this server; retry later",
+                headers={"Retry-After": IMPORT_BUSY_RETRY_AFTER},
+            )
+        try:
+            return await run_import(request, on_conflict, dry_run, atomic)
+        finally:
+            app.state.import_lock.release()
+
+    async def run_import(
+        request: Request, on_conflict: str, dry_run: bool, atomic: bool
+    ) -> JSONResponse:
+        # The body is held between the two passes in an export spill file: owner-only,
+        # unnamed (gone on close or crash), closed on every way out, and bounded by
+        # AGENTFLIGHT_MAX_BODY_BYTES (BodySizeLimit, and counted here too).
         fh = export.spill_file()
         source = importer.SpooledSource(fh)
         try:
+            size = 0
             async for chunk in request.stream():  # 413 past AGENTFLIGHT_MAX_BODY_BYTES
+                size += len(chunk)
+                if size > settings.max_body_bytes:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"body over AGENTFLIGHT_MAX_BODY_BYTES ({settings.max_body_bytes})",
+                    )
                 fh.write(chunk)
             limits = importer.ImportLimits(
                 max_bytes=settings.max_import_bytes,

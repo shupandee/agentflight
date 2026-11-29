@@ -237,6 +237,28 @@ class Redacted:
     rejected: list[str]
 
 
+def is_database_locked(exc: BaseException) -> bool:
+    """Whether a database error is SQLite's ``database is locked`` (or ``database table is
+    locked``): the busy timeout ran out while another connection held the write lock."""
+    orig = getattr(exc, "orig", None)
+    message = str(orig if orig is not None else exc).lower()
+    return "database is locked" in message or "database table is locked" in message
+
+
+def strip_import_attributes(spans: list[SpanIn]) -> int:
+    """Remove client-sent ``agentflight.import.*`` span attributes, in place; return how
+    many. Those keys are import provenance, written only by the server's importer: they
+    are protected from redaction and partly left out of content hashes, so a client must
+    not be able to set them."""
+    stripped = 0
+    for span in spans:
+        keys = [k for k in span.attributes if k.startswith(A.IMPORT_PREFIX)]
+        for key in keys:
+            del span.attributes[key]
+        stripped += len(keys)
+    return stripped
+
+
 def redact_spans(
     policy: redaction.Policy | None, spans: list[SpanIn], max_chars: int | None
 ) -> Redacted:

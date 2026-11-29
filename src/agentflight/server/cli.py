@@ -190,7 +190,11 @@ def _outcome_line(outcome: importer.RunOutcome) -> str:
         else ""
     )
     reason = f": {outcome.reason}" if outcome.reason else ""
-    return f"{outcome.status:<9} {outcome.run_id}{moved} ({outcome.events} events){reason}"
+    line = f"{outcome.status:<9} {outcome.run_id}{moved} ({outcome.events} events){reason}"
+    if outcome.adjustments:
+        fields = ", ".join(a["field"] for a in outcome.adjustments)
+        line += f" [run line disagreed with its events, recomputed: {fields}]"
+    return line
 
 
 def import_command(args: argparse.Namespace, settings: Settings) -> int:
@@ -337,7 +341,8 @@ def main(argv: list[str] | None = None) -> int:
         default=importer.DEFAULT_ON_CONFLICT,
         help="a run id that is already stored: skip-identical (default: identical is "
         "unchanged, different is a conflict, not written), remap (import every run of the "
-        "bundle under a derived id), replace (delete the stored run, store the bundle's), "
+        "bundle under an id derived from its id and content hash), replace (delete the "
+        "stored run, store the bundle's), "
         "fail (stop at the first stored id)",
     )
     imp.add_argument("--dry-run", action="store_true", help="check and report, write nothing")

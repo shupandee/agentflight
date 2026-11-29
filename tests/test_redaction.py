@@ -486,7 +486,13 @@ def test_a_failing_value_is_stored_as_failed_by_default(
     resp = api.post(
         "/v1/spans", json={"spans": [span("1", {"app.blob": CANARY, "app.ok": "fine"})]}
     )
-    assert resp.json() == {"accepted": 1, "runs": [T], "rejected": 0, "error_message": None}
+    assert resp.json() == {
+        "accepted": 1,
+        "runs": [T],
+        "rejected": 0,
+        "error_message": None,
+        "stripped_attributes": 0,
+    }
     e = event(api, "1")
     assert e["attributes"]["app.blob"] == FAILED
     assert e["attributes"]["app.ok"] == "fine"
