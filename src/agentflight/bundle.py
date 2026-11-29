@@ -13,10 +13,15 @@ Values are the *stored* form (payload attributes as JSON strings, redaction and 
 info intact). Derived data (event columns such as ``model`` and run totals) is left out;
 an importer recomputes it.
 
-``content_sha256`` is a sha256 over the canonical JSON (sorted keys, no spaces) of the
-run object without ``last_seen_ns``, then of each event with any ``agentflight.import.*``
-attributes left out, one per line, in ``(start_time_ns, span_id)`` order. It is the same
-for a run stored in SQLite or Postgres (JSONB doesn't keep key order, hence the sorting).
+``content_sha256`` is a sha256 over the canonical JSON (sorted keys, no spaces, integral
+floats written as integers) of the run object without ``last_seen_ns``, then of each
+event with any ``agentflight.import.*`` attributes left out, one per line, in
+``(start_time_ns, span_id)`` order. It is the same for a run stored in SQLite or Postgres
+(JSONB doesn't keep key order, hence the sorting, and keeps numbers as exact decimals,
+hence the float normalization).
+
+The format is unstable until AgentFlight 0.4.0: ``schema_version`` 1 may still change
+before that release.
 
 Checksums detect corruption and truncation, not tampering: anyone who can edit a bundle
 can recompute them. This module is pure (no database): an encoder that turns records into
@@ -29,9 +34,11 @@ import gzip
 import hashlib
 import io
 import json
+import math
 import re
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
+from decimal import Decimal
 from typing import IO, Any, cast
 
 FORMAT = "agentflight-bundle"
@@ -98,10 +105,41 @@ class BundleTooLarge(BundleError):
     """A size cap was hit while reading (which cap, and its value, are in the message)."""
 
 
+def _number(value: float) -> int | float:
+    if not math.isfinite(value):
+        raise BundleError(f"{value!r} can't be hashed: NaN and Infinity aren't JSON numbers")
+    if value.is_integer():
+        # The integer the float's shortest decimal form denotes (1e20 -> 10**20, 1e300 ->
+        # 10**300), which is what Postgres JSONB keeps and gives back; -0.0 becomes 0.
+        return int(Decimal(repr(value)))
+    return value
+
+
+def normalize(value: Any) -> Any:
+    """``value`` with every integral float written as an integer (``-0.0`` as ``0``).
+
+    Postgres stores JSON numbers as exact decimals, so a float such as ``1e20`` or ``2.0``
+    can come back as an integer, while SQLite gives back the float. Hashing the integer on
+    both sides keeps ``content_sha256`` the same. NaN and Infinity raise
+    :class:`BundleError`."""
+    if isinstance(value, float):
+        return _number(value)
+    if isinstance(value, dict):
+        return {k: normalize(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [normalize(v) for v in value]
+    return value
+
+
 def canonical(value: Any) -> bytes:
-    """Canonical JSON bytes: sorted keys, no spaces, characters (not ``\\u`` escapes)."""
+    """Canonical JSON bytes: sorted keys, no spaces, characters (not ``\\u`` escapes),
+    numbers normalized (:func:`normalize`)."""
     return json.dumps(
-        value, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False
+        normalize(value),
+        sort_keys=True,
+        ensure_ascii=False,
+        separators=(",", ":"),
+        allow_nan=False,
     ).encode()
 
 

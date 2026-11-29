@@ -15,14 +15,15 @@ file hash (never its patterns).
 from __future__ import annotations
 
 import hashlib
+import tempfile
 import time
 import uuid
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
-from sqlalchemy import inspect, select, text
+from sqlalchemy import func, inspect, select, text
 from sqlalchemy.orm import Session
 
 from agentflight import __version__, bundle, redaction
@@ -31,6 +32,7 @@ from agentflight.server import service
 from agentflight.server.models import Event, Run
 
 DEFAULT_CHUNK = 500
+SPOOL_MEMORY = 8 * 1024 * 1024  # a run's event lines kept in memory before a temp file
 
 
 class ExportError(Exception):
@@ -39,6 +41,29 @@ class ExportError(Exception):
 
 class RunNotFound(ExportError, LookupError):
     pass
+
+
+class TooManyRuns(ExportError):
+    """More runs would be exported than the cap allows. ``matched`` is how many runs the
+    filters matched (``None`` for explicit run ids, which aren't capped), ``linked`` how
+    many linked runs were added (``None`` if the filters alone were already over)."""
+
+    def __init__(self, matched: int | None, linked: int | None, cap: int) -> None:
+        self.matched, self.linked, self.cap = matched, linked, cap
+        self.total = (matched or 0) + (linked or 0)
+        super().__init__(self.describe())
+
+    def describe(self, cap: str | None = None) -> str:
+        if self.matched is None:
+            what = f"the linked runs come to {self.linked:,}"
+        elif self.linked is None:
+            what = f"{self.matched:,} runs match"
+        else:
+            what = (
+                f"{self.matched:,} runs match and {self.linked:,} linked runs were added "
+                f"({self.total:,} in all)"
+            )
+        return f"{what}, more than {cap or f'the cap of {self.cap:,} runs'}"
 
 
 @dataclass(frozen=True)
@@ -89,13 +114,18 @@ def select_runs(
     with_children: bool = False,
     with_replay_source: bool = False,
     abandoned_before_ns: int | None = None,
+    max_runs: int | None = None,
 ) -> list[str]:
     """Run ids to export, in order: the given ids (each must exist, else
     :class:`RunNotFound`), or the runs matching ``filters`` (newest first, ``limit`` and
     ``offset`` applied), then, if asked, linked runs: sub-agent runs (following
     ``parent_run_id`` down) and replay sources (``agentflight.replay.source_run`` on a run
     span), repeated until nothing new is found. Linked runs not in the database are left
-    out (the link stays as a dangling id)."""
+    out (the link stays as a dangling id).
+
+    With ``max_runs``, raises :class:`TooManyRuns` when the runs matched by ``filters``
+    plus the linked runs added are more than that, or (explicit ids, which aren't capped)
+    when the linked runs added alone are. The filter count is checked first, in SQL."""
     if run_ids:
         selected = list(dict.fromkeys(run_ids))
         bad = [r for r in selected if not service.valid_run_id(r)]
@@ -108,6 +138,15 @@ def select_runs(
         if missing:
             raise RunNotFound(f"run {missing[0]} not found")
     else:
+        if max_runs is not None and limit is None:
+            count_query = service._filtered(
+                select(func.count()).select_from(Run),
+                filters or service.RunFilters(),
+                abandoned_before_ns,
+            )
+            matched = session.scalar(count_query) or 0
+            if matched > max_runs:
+                raise TooManyRuns(matched, None, max_runs)
         query = service._filtered(
             select(Run.id), filters or service.RunFilters(), abandoned_before_ns
         ).order_by(Run.start_time_ns.desc(), Run.id)
@@ -115,9 +154,16 @@ def select_runs(
             query = query.limit(limit)
         selected = list(session.scalars(query.offset(offset)))
     if with_children or with_replay_source:
+        own = len(selected)
         selected = with_linked(
             session, selected, children=with_children, sources=with_replay_source
         )
+        linked = len(selected) - own
+        if max_runs is not None:
+            if run_ids and linked > max_runs:
+                raise TooManyRuns(None, linked, max_runs)
+            if not run_ids and len(selected) > max_runs:
+                raise TooManyRuns(own, linked, max_runs)
     return selected
 
 
@@ -235,9 +281,9 @@ def redact_event(
 class Export:
     """Iterating yields the bundle's bytes, line by line (uncompressed).
 
-    The session should see one snapshot (Postgres: REPEATABLE READ, set here). If a run
-    changes between the two reads (SQLite, a run still being written), the export stops
-    with :class:`ExportError` before the end record, so the file can't be imported.
+    Each run is read in its own read transaction (see :meth:`_begin_run`), so the count
+    and hash on its run line match the events written even while the server records. The
+    session must not have uncommitted changes; it is committed between runs.
     """
 
     def __init__(
@@ -265,10 +311,19 @@ class Export:
                 event = redact_event(run_id, event, self.policy.policy, self.max_chars)
             yield event
 
+    def _begin_run(self) -> None:
+        """End any open transaction and start this run's read transaction: REPEATABLE READ
+        on Postgres, an explicit (deferred) ``BEGIN`` on SQLite, so both passes over the
+        run see the same data."""
+        session = self.session
+        session.commit()
+        if session.get_bind().dialect.name == "postgresql":
+            session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
+        elif session.get_bind().dialect.name == "sqlite":
+            session.connection().exec_driver_sql("BEGIN")
+
     def __iter__(self) -> Iterator[bytes]:
         session = self.session
-        if session.get_bind().dialect.name == "postgresql" and not session.in_transaction():
-            session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
         yield self.encoder.header(
             bundle_id=self.bundle_id,
             exported_at_ns=time.time_ns(),
@@ -278,24 +333,42 @@ class Export:
             export_policy=self.policy.header() if self.policy else None,
         )
         for run_id in self.run_ids:
-            run = session.get(Run, run_id)
-            if run is None:  # deleted since it was selected
-                raise ExportError(f"run {run_id} was deleted during the export")
-            row = run_row(run)
-            first = bundle.ContentHash(row)
-            for event in self._events(run_id):
-                first.add(event)
-            digest = first.hexdigest()
-            yield self.encoder.run(row, event_count=first.events, content_sha256=digest)
-            second = bundle.ContentHash(row)
-            for event in self._events(run_id):
-                second.add(event)
-                if second.events > first.events:
-                    break
-                yield self.encoder.event(run_id, event)
-            if second.events != first.events or second.hexdigest() != digest:
-                raise ExportError(f"run {run_id} changed during the export; export it again")
-            session.expunge(run)
+            # One read transaction per run, held only while the run is read from the
+            # database: its event lines go to a spool (memory up to SPOOL_MEMORY, then a
+            # temporary file) and are sent after the transaction ends, so a slow client
+            # or disk never keeps a transaction (or SQLite's read lock) open.
+            with tempfile.SpooledTemporaryFile(max_size=SPOOL_MEMORY) as spool:
+                self._begin_run()
+                try:
+                    run_line = self._read_run(run_id, spool)
+                finally:
+                    session.commit()
+                yield run_line
+                spool.seek(0)
+                while chunk := spool.read(64 * 1024):
+                    yield chunk
         end = self.encoder.end()
         self.sha256 = self.encoder.sha256
         yield end
+
+    def _read_run(self, run_id: str, spool: IO[bytes]) -> bytes:
+        run = self.session.get(Run, run_id)
+        if run is None:  # deleted since it was selected
+            raise ExportError(f"run {run_id} was deleted during the export")
+        row = run_row(run)
+        self.session.expunge(run)
+        first = bundle.ContentHash(row)
+        for event in self._events(run_id):
+            first.add(event)
+        digest = first.hexdigest()
+        run_line = self.encoder.run(row, event_count=first.events, content_sha256=digest)
+        second = bundle.ContentHash(row)
+        for event in self._events(run_id):
+            second.add(event)
+            if second.events > first.events:
+                break
+            spool.write(self.encoder.event(run_id, event))
+        if second.events != first.events or second.hexdigest() != digest:
+            # Not expected inside one read transaction; kept as a safety net.
+            raise ExportError(f"run {run_id} changed during export, retry")
+        return run_line

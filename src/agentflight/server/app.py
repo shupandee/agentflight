@@ -326,6 +326,16 @@ def create_app(engine: Engine | None = None, settings: Settings | None = None) -
             raise HTTPException(status_code=503, detail=str(exc)) from exc
         return Response(body, media_type="application/json")
 
+    def too_many_runs(exc: export.TooManyRuns) -> HTTPException:
+        return HTTPException(
+            status_code=413,
+            detail=f"{exc.describe(f'the server export cap of {exc.cap:,} runs')} "
+            "(AGENTFLIGHT_MAX_EXPORT_RUNS); "
+            + ("narrow the filters (e.g. since_ns/until_ns), " if exc.matched is not None else "")
+            + "raise AGENTFLIGHT_MAX_EXPORT_RUNS, or use `agentflight-server export` on the "
+            "database",
+        )
+
     def export_response(
         run_ids: list[str], apply_policy: bool, compress: bool, filename: str
     ) -> StreamingResponse:
@@ -375,33 +385,37 @@ def create_app(engine: Engine | None = None, settings: Settings | None = None) -
                 [run_id],
                 with_children=with_children,
                 with_replay_source=with_replay_source,
+                max_runs=settings.max_export_runs,
             )
         except export.RunNotFound as exc:
             raise HTTPException(status_code=404, detail="run not found") from exc
+        except export.TooManyRuns as exc:
+            raise too_many_runs(exc) from exc
         return export_response(ids, apply_policy, gzip, f"agentflight-{run_id}")
 
     @app.get("/v1/export", dependencies=[CanRead])
     def export_runs(
         session: SessionDep,
         filters: FiltersDep,
-        limit: Annotated[int, Query(ge=1, le=500)] = 50,
-        offset: Annotated[int, Query(ge=0)] = 0,
         with_children: bool = False,
         with_replay_source: bool = False,
         apply_policy: bool = False,
         gzip: bool = False,
     ) -> StreamingResponse:
-        """The runs ``GET /v1/runs`` would list with the same filters, ``limit`` and
-        ``offset`` (newest first), as one bundle, plus linked runs if asked for."""
-        ids = export.select_runs(
-            session,
-            filters=filters,
-            limit=limit,
-            offset=offset,
-            with_children=with_children,
-            with_replay_source=with_replay_source,
-            abandoned_before_ns=settings.abandoned_before_ns(time.time_ns()),
-        )
+        """Every run matching the ``GET /v1/runs`` filters (newest first), plus linked
+        runs if asked for, as one bundle. 413 before anything is sent when that is more
+        than AGENTFLIGHT_MAX_EXPORT_RUNS runs (linked runs count)."""
+        try:
+            ids = export.select_runs(
+                session,
+                filters=filters,
+                with_children=with_children,
+                with_replay_source=with_replay_source,
+                abandoned_before_ns=settings.abandoned_before_ns(time.time_ns()),
+                max_runs=settings.max_export_runs,
+            )
+        except export.TooManyRuns as exc:
+            raise too_many_runs(exc) from exc
         return export_response(ids, apply_policy, gzip, "agentflight-export")
 
     @app.get("/v1/runs/{run_id}/events/{span_id}", response_model=EventOut, dependencies=[CanRead])

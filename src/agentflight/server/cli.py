@@ -83,6 +83,16 @@ def _meta(value: str) -> tuple[str, str]:
     return key, val
 
 
+def _too_many(exc: export.TooManyRuns) -> str:
+    need = exc.linked if exc.matched is None else exc.total
+    linked = " (--with-children/--with-replay-source runs count too)" if exc.linked else ""
+    narrow = "" if exc.matched is None else "narrow the filters or "
+    return (
+        f"{exc.describe(f'--max-runs ({exc.cap:,})')}{linked}; "
+        f"{narrow}pass --max-runs {need} (or more) to export them"
+    )
+
+
 def check_at_head(session: Session) -> None:
     current, head = export.db_revision(session), export.head_revision()
     if current != head:
@@ -126,20 +136,15 @@ def export_command(args: argparse.Namespace, settings: Settings) -> int:
                     session,
                     args.run_ids,
                     filters=filters,
-                    limit=None if args.run_ids else args.max_runs + 1,
+                    with_children=args.with_children,
+                    with_replay_source=args.with_replay_source,
                     abandoned_before_ns=settings.abandoned_before_ns(time.time_ns()),
+                    max_runs=args.max_runs,
                 )
             except export.RunNotFound as exc:
                 raise CliError(str(exc)) from exc
-            if not args.run_ids and len(ids) > args.max_runs:
-                raise CliError(
-                    f"more than {args.max_runs:,} runs match; narrow the filters or raise "
-                    "--max-runs"
-                )
-            if args.with_children or args.with_replay_source:
-                ids = export.with_linked(
-                    session, ids, children=args.with_children, sources=args.with_replay_source
-                )
+            except export.TooManyRuns as exc:
+                raise CliError(_too_many(exc)) from exc
         compress = args.gzip or (args.output != "-" and args.output.endswith(".gz"))
         with sessions() as session:
             job = export.Export(session, ids, policy=policy, max_chars=settings.max_attribute_chars)
