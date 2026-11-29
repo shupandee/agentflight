@@ -67,6 +67,13 @@ REPLAY_STEP = "agentflight.replay.step"  # on llm/tool spans: step index in the 
 # On llm/tool spans: "cached" (served from the recording), "override" (fork output) or "live"
 REPLAY_SOURCE = "agentflight.replay.source"
 
+# Import provenance, written by the server on the root span of an imported run (see
+# agentflight-server import). Never redacted, never part of a bundle's content_sha256.
+IMPORT_PREFIX = "agentflight.import."
+IMPORT_BUNDLE_ID = "agentflight.import.bundle_id"  # the bundle it came from
+IMPORT_IMPORTED_AT = "agentflight.import.imported_at_ns"  # server clock, ns
+IMPORT_ORIGINAL_RUN_ID = "agentflight.import.original_run_id"  # set when the id was remapped
+
 # JSON object: attribute key -> {original_length, stored_length, reason}
 TRUNCATED = "agentflight.truncated"
 

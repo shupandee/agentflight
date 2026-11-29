@@ -19,7 +19,7 @@ from starlette.concurrency import run_in_threadpool
 
 from agentflight import __version__, bundle, diff
 from agentflight.redaction import Policy, PolicyError
-from agentflight.server import diffing, export, otlp, service
+from agentflight.server import diffing, export, importer, otlp, service
 from agentflight.server.auth import RedactingFilter, authorize, require
 from agentflight.server.db import make_engine, session_factory
 from agentflight.server.limits import BodySizeLimit, PayloadTooLarge, check_spans
@@ -97,6 +97,8 @@ FiltersDep = Annotated[service.RunFilters, Depends(run_filters)]
 CanIngest = Depends(require(Permission.INGEST))
 CanRead = Depends(require(Permission.READ))
 CanDelete = Depends(require(Permission.DELETE))
+CanImport = Depends(require(Permission.IMPORT))
+OnConflict = Literal["skip-identical", "remap", "replace", "fail"]
 
 _LOG_FILTER = RedactingFilter(())
 LOGGERS = ("uvicorn", "uvicorn.access", "uvicorn.error", "fastapi", "agentflight")
@@ -431,6 +433,61 @@ def create_app(engine: Engine | None = None, settings: Settings | None = None) -
         if not service.delete_run(session, run_id):
             raise HTTPException(status_code=404, detail="run not found")
         return Response(status_code=204)
+
+    @app.post("/v1/import", dependencies=[CanImport])
+    async def import_bundle(
+        request: Request,
+        on_conflict: OnConflict = "skip-identical",
+        dry_run: bool = False,
+        atomic: bool = False,
+    ) -> JSONResponse:
+        """Import an AgentFlight bundle (the body: NDJSON, or gzip). Needs the ``import``
+        permission (``ingest`` isn't enough), and ``delete`` too for
+        ``on_conflict=replace``. The whole bundle is checked before anything is written:
+        400 if it is malformed, truncated, corrupt or from a newer AgentFlight, 413 over
+        AGENTFLIGHT_MAX_BODY_BYTES (compressed body, and each line),
+        AGENTFLIGHT_MAX_IMPORT_BYTES (decompressed) or AGENTFLIGHT_MAX_IMPORT_RUNS. Then
+        one transaction per run, with the server's redaction policy applied. 200 with the
+        report when every run is stored (imported, unchanged, remapped, replaced), 409
+        with the same report when some run isn't."""
+        if on_conflict == "replace":
+            denied = authorize(request, Permission.DELETE)
+            if denied is not None:
+                raise HTTPException(
+                    status_code=denied.status_code,
+                    detail=f"on_conflict=replace needs the delete permission ({denied.detail})",
+                    headers=denied.headers,
+                )
+        fh = export.spill_file()
+        source = importer.SpooledSource(fh)
+        try:
+            async for chunk in request.stream():  # 413 past AGENTFLIGHT_MAX_BODY_BYTES
+                fh.write(chunk)
+            limits = importer.ImportLimits(
+                max_bytes=settings.max_import_bytes,
+                max_line_bytes=settings.max_body_bytes,
+                max_runs=settings.max_import_runs,
+            )
+            try:
+                report = await run_in_threadpool(
+                    importer.import_bundle,
+                    app.state.sessions,
+                    source,
+                    settings=settings,
+                    limits=limits,
+                    policy=policy,
+                    on_conflict=on_conflict,
+                    dry_run=dry_run,
+                    atomic=atomic,
+                )
+            except importer.ImportRefused as exc:
+                raise HTTPException(
+                    status_code=413 if exc.too_large else 400,
+                    detail=f"import refused, nothing written: {exc}",
+                ) from exc
+        finally:
+            source.close()
+        return JSONResponse(report.to_dict(), status_code=200 if report.ok else 409)
 
     install_viewer(app, settings)
     return app

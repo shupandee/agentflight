@@ -11,6 +11,7 @@ class Permission(StrEnum):
     INGEST = "ingest"
     READ = "read"
     DELETE = "delete"
+    IMPORT = "import"  # POST /v1/import; not implied by ingest (replace also needs delete)
 
 
 ALL_PERMISSIONS = frozenset(Permission)
@@ -81,6 +82,12 @@ DEFAULT_MAX_CONCURRENT_DIFFS = 2
 DEFAULT_MAX_EXPORT_RUNS = 500
 # Largest run an export spools to a temporary file (bytes of its event lines); see export.
 DEFAULT_MAX_EXPORT_SPOOL_BYTES = 1024 * 1024 * 1024
+# POST /v1/import: decompressed bundle bytes and runs per request (the compressed body is
+# capped by max_body_bytes, each line too). 128 MiB: on SQLite a run holds the write lock
+# about 18 ms per MiB (one machine, docs/benchmarks/import-sqlite-2026-11-29.md), so an
+# HTTP import stays well under the 5 s busy timeout ingest waits for.
+DEFAULT_MAX_IMPORT_BYTES = 128 * 1024 * 1024
+DEFAULT_MAX_IMPORT_RUNS = 500
 
 
 def _int(name: str, default: int) -> int:
@@ -137,6 +144,8 @@ class Settings:
     diff_processes: bool = True
     max_export_runs: int = DEFAULT_MAX_EXPORT_RUNS
     max_export_spool_bytes: int = DEFAULT_MAX_EXPORT_SPOOL_BYTES
+    max_import_bytes: int = DEFAULT_MAX_IMPORT_BYTES
+    max_import_runs: int = DEFAULT_MAX_IMPORT_RUNS
 
     @property
     def api_keys(self) -> dict[str, frozenset[Permission]]:
@@ -184,6 +193,8 @@ class Settings:
             "AGENTFLIGHT_MAX_CONCURRENT_DIFFS": self.max_concurrent_diffs,
             "AGENTFLIGHT_MAX_EXPORT_RUNS": self.max_export_runs,
             "AGENTFLIGHT_MAX_EXPORT_SPOOL_BYTES": self.max_export_spool_bytes,
+            "AGENTFLIGHT_MAX_IMPORT_BYTES": self.max_import_bytes,
+            "AGENTFLIGHT_MAX_IMPORT_RUNS": self.max_import_runs,
         }
         for name, value in limits.items():
             if value <= 0:
@@ -246,4 +257,6 @@ class Settings:
             max_export_spool_bytes=_int(
                 "AGENTFLIGHT_MAX_EXPORT_SPOOL_BYTES", DEFAULT_MAX_EXPORT_SPOOL_BYTES
             ),
+            max_import_bytes=_int("AGENTFLIGHT_MAX_IMPORT_BYTES", DEFAULT_MAX_IMPORT_BYTES),
+            max_import_runs=_int("AGENTFLIGHT_MAX_IMPORT_RUNS", DEFAULT_MAX_IMPORT_RUNS),
         )

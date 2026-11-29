@@ -45,7 +45,7 @@ FORMAT = "agentflight-bundle"
 SCHEMA_VERSION = 1
 MEDIA_TYPE = "application/x-ndjson"
 SUFFIX = ".afb.jsonl"
-IMPORT_PREFIX = "agentflight.import."
+IMPORT_PREFIX = "agentflight.import."  # agentflight.attributes.IMPORT_PREFIX
 """Attributes an importer adds (provenance); never part of ``content_sha256``."""
 
 HEADER_KEYS = frozenset(
