@@ -526,7 +526,9 @@ def child_runs(
     return [summarize(r, abandoned_before_ns) for r in session.scalars(query)]
 
 
-def span_tree_order(session: Session, run_id: str) -> list[tuple[str, int]]:
+def span_tree_order(
+    session: Session, run_id: str, root: str | None = None
+) -> list[tuple[str, int]]:
     """Every span of a run as ``(span_id, depth)`` in tree order (depth-first, siblings by
     start time).
 
@@ -534,6 +536,9 @@ def span_tree_order(session: Session, run_id: str) -> list[tuple[str, int]]:
     loading every event. Spans whose parent isn't in the run (not received yet, or from
     another service) start their own subtree at depth 0, as do spans caught in a parent
     cycle.
+
+    With ``root``, only that span's subtree (depth 0 is ``root``). ``root`` may also be a
+    parent span id that isn't stored (yet): then the spans waiting for it, at depth 0.
     """
     rows = session.execute(
         select(Event.span_id, Event.parent_span_id)
@@ -542,9 +547,12 @@ def span_tree_order(session: Session, run_id: str) -> list[tuple[str, int]]:
     ).all()
     ids = {span_id for span_id, _ in rows}
     children: dict[str | None, list[str]] = {}
+    waiting: dict[str, list[str]] = {}  # missing parent -> spans that name it
     for span_id, parent in rows:
         key = parent if parent in ids and parent != span_id else None
         children.setdefault(key, []).append(span_id)
+        if parent is not None and parent not in ids:
+            waiting.setdefault(parent, []).append(span_id)
     order: list[tuple[str, int]] = []
     seen: set[str] = set()
 
@@ -558,6 +566,9 @@ def span_tree_order(session: Session, run_id: str) -> list[tuple[str, int]]:
             order.append((span_id, depth))
             stack.extend((c, depth + 1) for c in reversed(children.get(span_id, [])))
 
+    if root is not None:
+        walk([root] if root in ids else waiting.get(root, []))
+        return order
     walk(children.get(None, []))
     if len(seen) < len(rows):  # cycles: nothing in them is reachable from a root
         walk([span_id for span_id, _ in rows if span_id not in seen])
@@ -571,12 +582,16 @@ def get_run_tree_page(
     offset: int,
     limit: int,
     abandoned_before_ns: int | None = None,
-) -> tuple[RunDetail, list[int]] | None:
-    """A page of a run's events in tree order, without payloads, and each one's depth."""
+    root: str | None = None,
+) -> tuple[RunDetail, list[int], int] | None:
+    """A page of a run's events in tree order, without payloads, each one's depth, and how
+    many events the (sub)tree has. ``root`` limits it to one span's subtree (see
+    :func:`span_tree_order`)."""
     run = session.get(Run, run_id)
     if run is None:
         return None
-    page = span_tree_order(session, run_id)[offset : offset + limit]
+    order = span_tree_order(session, run_id, root)
+    page = order[offset : offset + limit]
     wanted = [span_id for span_id, _ in page]
     loaded = {
         e.span_id: e
@@ -592,7 +607,7 @@ def get_run_tree_page(
         events_offset=offset,
         events_limit=limit,
     )
-    return detail, [depth for span_id, depth in page if span_id in loaded]
+    return detail, [depth for span_id, depth in page if span_id in loaded], len(order)
 
 
 def get_event(session: Session, run_id: str, span_id: str) -> EventOut | None:

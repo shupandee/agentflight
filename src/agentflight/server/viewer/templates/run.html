@@ -4,6 +4,8 @@
 <p class="crumbs"><a href="/ui">Runs</a> / <span class="id">{{ run.id }}</span></p>
 <section class="run-head">
   <h1>{{ run.name or "(unnamed run)" }} <span class="status st-{{ run.status }}">{{ run.status }}</span></h1>
+  {% set tab = "timeline" %}
+  {% include "_run_tabs.html" %}
   <dl class="stats">
     <div><dt>Started</dt><dd>{{ run.start_time_ns | utc }}</dd></div>
     <div><dt>Duration</dt><dd>{{ run.duration_ms | duration }}</dd></div>
@@ -46,6 +48,34 @@
   <details class="meta"><summary>Metadata</summary><pre>{{ run.metadata | pretty }}</pre></details>
   {% endif %}
 </section>
+{% if focus %}
+{% set fe = focus.event %}
+<section class="focus" aria-label="Agent">
+  {% if fe %}
+  {% set fa = fe.attributes %}
+  <h2>{% if fa.get("agentflight.agent.name") is not none %}Agent <span class="aname">{{ fa.get("agentflight.agent.name") }}</span>{% else %}<span class="kind kind-{{ fe.kind }}">{{ fe.kind }}</span> {{ fe.name }}{% endif %}
+    <span class="status st-{{ 'error' if fe.status == 'error' else ('ok' if fe.status == 'ok' else 'unknown') }}">{{ fe.status }}</span>
+    <span class="muted">· {{ subtree_count | number }} event{% if subtree_count != 1 %}s{% endif %} in this subtree</span></h2>
+  {% if fa.get("agentflight.agent.task") is not none %}<p class="atask-full">{{ fa.get("agentflight.agent.task") }}</p>{% endif %}
+  {% if fa.get("agentflight.agent.model") is not none %}<p class="muted">model {{ fa.get("agentflight.agent.model") }}</p>{% endif %}
+  {% if fe.status == "error" and fe.status_message %}<div class="errmsg">{{ fe.status_message }}</div>{% endif %}
+  <div class="io">
+    {% for key, label in [("agentflight.node.input", "Prompt"), ("agentflight.node.output", "Final output")] %}
+    <div>
+      <h4>{{ label }}</h4>
+      {% if key in fa %}<pre>{{ fa[key] | pretty }}</pre>{% else %}<p class="muted">not recorded</p>{% endif %}
+      {% if key in fe.redacted %}<p class="redacted">redacted by the server ({{ (fe.redacted[key].get("rules") or []) | join(", ") }})</p>{% endif %}
+      {% if key in fe.truncated %}<p class="note">Truncated when recorded: {{ fe.truncated[key].get("stored_length") | number }} of {{ fe.truncated[key].get("original_length") | number }} characters kept</p>{% endif %}
+    </div>
+    {% endfor %}
+  </div>
+  {% else %}
+  <h2>Agent <span class="id">{{ focus.span_id }}</span> <span class="status st-running">node not received yet</span> <span class="muted">· {{ subtree_count | number }} event{% if subtree_count != 1 %}s{% endif %} waiting for it</span></h2>
+  <p class="muted">These events name a parent span that hasn't arrived (an integration may send an agent's node only when it finishes).</p>
+  {% endif %}
+  <p><a href="/ui/runs/{{ run.id }}/agents">← agents</a> · <a href="/ui/runs/{{ run.id }}">all events</a></p>
+</section>
+{% endif %}
 <div class="run-body">
   <section class="timeline">
     <h2>Timeline</h2>

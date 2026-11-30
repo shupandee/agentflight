@@ -8,7 +8,7 @@ import threading
 import time
 from collections.abc import AsyncIterator, Iterator, Mapping
 from contextlib import asynccontextmanager
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
@@ -20,7 +20,7 @@ from starlette.concurrency import run_in_threadpool
 
 from agentflight import __version__, bundle, diff
 from agentflight.redaction import Policy, PolicyError
-from agentflight.server import diffing, export, importer, otlp, service
+from agentflight.server import agents, diffing, export, importer, otlp, service
 from agentflight.server.auth import RedactingFilter, authorize, require
 from agentflight.server.db import make_engine, session_factory
 from agentflight.server.limits import (
@@ -338,6 +338,31 @@ def create_app(engine: Engine | None = None, settings: Settings | None = None) -
         if run is None:
             raise HTTPException(status_code=404, detail="run not found")
         return run
+
+    @app.get("/v1/runs/{run_id}/agents", dependencies=[CanRead])
+    def get_run_agents(
+        run_id: str,
+        session: SessionDep,
+        all_nodes: bool = False,
+        sort: Annotated[Literal["start", "tokens", "errors"], Query()] = "start",
+    ) -> dict[str, Any]:
+        """The run's agents (a box per agent, with roll-ups over its subtree), in tree
+        order. 404 like ``GET /v1/runs/{id}``; 413 above AGENTFLIGHT_MAX_AGENT_VIEW_SPANS.
+        A run with no agents is 200 with ``agent_count`` 0."""
+        try:
+            view = agents.agents_view(
+                session,
+                run_id,
+                max_spans=settings.max_agent_view_spans,
+                all_nodes=all_nodes,
+                sort=sort,
+                abandoned_before_ns=settings.abandoned_before_ns(time.time_ns()),
+            )
+        except agents.AgentsTooLarge as exc:
+            raise HTTPException(status_code=413, detail=str(exc)) from exc
+        if view is None:
+            raise HTTPException(status_code=404, detail="run not found")
+        return view
 
     @app.get("/v1/runs/{base_id}/diff/{head_id}", dependencies=[CanRead])
     def diff_runs(

@@ -96,6 +96,10 @@ DEFAULT_MAX_EXPORT_SPOOL_BYTES = 1024 * 1024 * 1024
 # HTTP import stays well under the 5 s busy timeout ingest waits for.
 DEFAULT_MAX_IMPORT_BYTES = 128 * 1024 * 1024
 DEFAULT_MAX_IMPORT_RUNS = 500
+# Largest run the agents view (/ui/runs/{id}/agents, GET /v1/runs/{id}/agents) rolls up.
+# Roll-ups are computed when read; 50,000 spans took about 0.2 s on SQLite on one machine
+# (docs/design/agents-view.md).
+DEFAULT_MAX_AGENT_VIEW_SPANS = 50_000
 
 
 def _int(name: str, default: int) -> int:
@@ -160,6 +164,7 @@ class Settings:
     max_export_spool_bytes: int = DEFAULT_MAX_EXPORT_SPOOL_BYTES
     max_import_bytes: int = DEFAULT_MAX_IMPORT_BYTES
     max_import_runs: int = DEFAULT_MAX_IMPORT_RUNS
+    max_agent_view_spans: int = DEFAULT_MAX_AGENT_VIEW_SPANS
 
     @property
     def api_keys(self) -> dict[str, frozenset[Permission]]:
@@ -252,6 +257,7 @@ class Settings:
             "AGENTFLIGHT_MAX_EXPORT_SPOOL_BYTES": self.max_export_spool_bytes,
             "AGENTFLIGHT_MAX_IMPORT_BYTES": self.max_import_bytes,
             "AGENTFLIGHT_MAX_IMPORT_RUNS": self.max_import_runs,
+            "AGENTFLIGHT_MAX_AGENT_VIEW_SPANS": self.max_agent_view_spans,
         }
         for name, value in limits.items():
             if value <= 0:
@@ -331,4 +337,7 @@ class Settings:
             ),
             max_import_bytes=_int("AGENTFLIGHT_MAX_IMPORT_BYTES", DEFAULT_MAX_IMPORT_BYTES),
             max_import_runs=_int("AGENTFLIGHT_MAX_IMPORT_RUNS", DEFAULT_MAX_IMPORT_RUNS),
+            max_agent_view_spans=_int(
+                "AGENTFLIGHT_MAX_AGENT_VIEW_SPANS", DEFAULT_MAX_AGENT_VIEW_SPANS
+            ),
         )
