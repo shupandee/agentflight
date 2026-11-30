@@ -290,3 +290,22 @@ def test_code_set_key_logs_nothing(engine: Engine, caplog: pytest.LogCaptureFixt
     caplog.set_level(logging.INFO, logger="agentflight")
     create_app(engine, Settings(api_key=ADMIN_KEY))
     assert _notices(caplog) == []
+
+
+def test_compose_passes_empty_values_for_unset_host_variables(
+    engine: Engine, env: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """docker-compose.yml passes ${VAR:-}: an empty variable counts as unset."""
+    env.setenv("AGENTFLIGHT_ADMIN_API_KEY", "")
+    env.setenv("AGENTFLIGHT_API_KEY", ADMIN_KEY)
+    c = _app(engine, caplog)
+    _seed(c, ADMIN_KEY)
+    assert [level for level, _ in _notices(caplog)] == [logging.WARNING]
+    env.setenv("AGENTFLIGHT_ADMIN_API_KEY", ADMIN_KEY)
+    env.setenv("AGENTFLIGHT_API_KEY", "")
+    caplog.clear()
+    _app(engine, caplog)
+    assert _notices(caplog) == []
+    env.setenv("AGENTFLIGHT_ADMIN_API_KEY", "")
+    with pytest.raises(RuntimeError, match="needs AGENTFLIGHT_ADMIN_API_KEY"):
+        create_app(engine)

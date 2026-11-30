@@ -13,8 +13,8 @@ No database migration (still revision `0005`), no change to the bundle format
 **Nothing changes for existing setups that only use `AGENTFLIGHT_API_KEY`, apart from a
 deprecation warning at server startup.** The key keeps every permission, viewer sessions
 stay valid, and the SDK and `agentflight diff` keep reading `AGENTFLIGHT_API_KEY` as
-before. (With `docker compose`, the host's `AGENTFLIGHT_API_KEY` is now handed to the
-container as `AGENTFLIGHT_ADMIN_API_KEY`, so there isn't even the warning.)
+before. `docker compose` passes the host's `AGENTFLIGHT_API_KEY` through as before (so the
+warning shows in the server log), and `AGENTFLIGHT_ADMIN_API_KEY` next to it.
 
 ### Added
 
@@ -63,8 +63,12 @@ container as `AGENTFLIGHT_ADMIN_API_KEY`, so there isn't even the warning.)
 - The SDK sets a run's parent attributes (`agentflight.run.parent_run_id`,
   `parent_span_id`) right after the run span starts instead of in its start attributes,
   so it can check them against the run's own id. The exported span is the same.
-- `docker-compose.yml` passes the server `AGENTFLIGHT_ADMIN_API_KEY` (from the host's
-  `AGENTFLIGHT_ADMIN_API_KEY`, or else its `AGENTFLIGHT_API_KEY`).
+- `docker-compose.yml` passes both `AGENTFLIGHT_ADMIN_API_KEY` and `AGENTFLIGHT_API_KEY`
+  from the host (each empty if unset), so the server applies the precedence above. It no
+  longer stops at `docker compose up` when `AGENTFLIGHT_API_KEY` is unset; with neither
+  key, the server refuses to start and says why. If the host's `AGENTFLIGHT_API_KEY` is a
+  scoped or ingest-only client key, set `AGENTFLIGHT_ADMIN_API_KEY`, or that key becomes
+  the all-permission key inside the container.
 - `scripts/smoke_release.py` runs the server (0.4.1 and later) with the single-machine
   setup: the admin key in `AGENTFLIGHT_ADMIN_API_KEY` and a client's ingest key in the
   inherited `AGENTFLIGHT_API_KEY`, also listed in `AGENTFLIGHT_API_KEYS`; it checks that

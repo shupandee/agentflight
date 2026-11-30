@@ -5,6 +5,13 @@ process group and stops when the terminal closes. These recipes start it from th
 operating system's service manager instead, once per login, for a personal server on
 `127.0.0.1:8000` with a SQLite database.
 
+**Testing status: the Windows and macOS recipes are not runtime-tested.** They are
+syntax-checked only (the macOS plist parses with Python's `plistlib`; the PowerShell has
+been reviewed but not executed) and have not been run on Windows or macOS. The Linux unit
+was checked with `systemd-analyze verify` but not run as a service either; the commands it
+runs (`migrate`, then `serve` with these variables) are the ones the release smoke test
+runs. Report anything that doesn't work as written.
+
 Each recipe assumes:
 
 - a folder for the server, its database and its log: `~/agentflight` (Windows:
@@ -34,6 +41,8 @@ period, run `agentflight-server cleanup --loop` the same way as a second task, u
 agent (see [Retention and deletion](../README.md#retention-and-deletion)).
 
 ## Windows: Task Scheduler
+
+> Not runtime-tested: reviewed, not yet run on Windows.
 
 1. Save this as `%USERPROFILE%\agentflight\run-server.ps1` (fill in the keys):
 
@@ -128,6 +137,9 @@ agent (see [Retention and deletion](../README.md#retention-and-deletion)).
   you import it (`systemctl --user import-environment`).
 
 ## macOS: launchd agent
+
+> Not runtime-tested: syntax-checked only (the plist parses with Python's `plistlib`), not
+> yet run on macOS.
 
 1. Save this as `~/Library/LaunchAgents/dev.agentflight.server.plist`, with your home
    folder in place of `/Users/you` (launchd doesn't expand `~` or `$HOME`) and the keys

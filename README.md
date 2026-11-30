@@ -76,7 +76,7 @@ export AGENTFLIGHT_ADMIN_API_KEY=$(openssl rand -hex 32)
 export AGENTFLIGHT_API_KEY=$AGENTFLIGHT_ADMIN_API_KEY   # or a scoped key, see Authentication
 
 # 1. Server + Postgres + retention job (applies Alembic migrations on start)
-docker compose up --build
+docker compose up --build       # passes both variables above to the server (see the note below)
 
 # or without Docker, using SQLite (from a checkout; elsewhere,
 # `pip install "agentflight-sdk[server]"`):
@@ -94,6 +94,14 @@ python examples/toy_agent.py
 curl -H "Authorization: Bearer $AGENTFLIGHT_API_KEY" localhost:8000/v1/runs
 curl -H "Authorization: Bearer $AGENTFLIGHT_API_KEY" localhost:8000/v1/runs/<run_id>
 ```
+
+**Docker Compose and `AGENTFLIGHT_API_KEY`:** Compose passes the host's
+`AGENTFLIGHT_ADMIN_API_KEY` and `AGENTFLIGHT_API_KEY` to the server. If only
+`AGENTFLIGHT_API_KEY` is set, the server uses it as its all-permission key and logs a
+deprecation warning. **If your host's `AGENTFLIGHT_API_KEY` holds a scoped or ingest-only
+client key, set `AGENTFLIGHT_ADMIN_API_KEY` explicitly**, or that client key becomes the
+all-permission key inside the container. With `AGENTFLIGHT_ADMIN_API_KEY` set, the server
+ignores `AGENTFLIGHT_API_KEY` (see [Authentication](#authentication)).
 
 **SQLite files use WAL mode** (`AGENTFLIGHT_SQLITE_JOURNAL_MODE`, default `wal`), so the
 server keeps recording while a large run is read (an export, a big run page).
