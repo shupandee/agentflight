@@ -14,9 +14,11 @@ from agentflight.replayer import (
     replay,
 )
 from agentflight.sdk import (
+    AgentHandle,
     LLMCall,
     Recorder,
     RunHandle,
+    agent,
     configure,
     decision,
     error,
@@ -30,9 +32,11 @@ from agentflight.sdk import (
     state_change,
     tool,
 )
+from agentflight.usage import Usage, normalize_usage
 
 __all__ = [
     "AgentFlightExporter",
+    "AgentHandle",
     "DiffOptions",
     "DiffTooLarge",
     "ForkSession",
@@ -46,6 +50,8 @@ __all__ = [
     "ReplayedError",
     "RunDiff",
     "RunHandle",
+    "Usage",
+    "agent",
     "configure",
     "decision",
     "diff_runs",
@@ -55,6 +61,7 @@ __all__ = [
     "fork",
     "get_recorder",
     "llm_call",
+    "normalize_usage",
     "redact_fields",
     "replay",
     "run",

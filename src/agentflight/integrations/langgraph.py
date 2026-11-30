@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import logging
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from typing import Any
 from uuid import UUID
 
@@ -34,6 +34,7 @@ from opentelemetry.trace import Span, Status, StatusCode
 
 from agentflight import attributes as A
 from agentflight import sdk
+from agentflight.usage import Usage, normalize_usage
 
 logger = logging.getLogger("agentflight")
 
@@ -93,19 +94,21 @@ def _is_bubble_up(exc: BaseException) -> bool:
     return any(cls.__name__ == _BUBBLE_UP for cls in type(exc).__mro__)
 
 
-def _usage(response: Any) -> tuple[Any, int | None, int | None]:
-    """(recorded response, tokens_in, tokens_out) from a LangChain ``LLMResult``."""
+def _usage(response: Any) -> tuple[Any, Usage]:
+    """(recorded response, usage) from a LangChain ``LLMResult``.
+
+    ``usage_metadata.input_tokens`` already includes cached input; its
+    ``input_token_details`` (``cache_read`` / ``cache_creation``) are the sub-counts. The
+    older ``llm_output["token_usage"]`` is OpenAI's shape (``prompt_tokens`` includes cache).
+    """
     generations = [g for batch in response.generations for g in batch]
     first = generations[0] if generations else None
     message = getattr(first, "message", None)
     recorded: Any = _jsonable(message) if message is not None else getattr(first, "text", None)
-    usage = getattr(message, "usage_metadata", None) or {}
-    tokens_in, tokens_out = usage.get("input_tokens"), usage.get("output_tokens")
-    if tokens_in is None and tokens_out is None:
-        token_usage = (response.llm_output or {}).get("token_usage") or {}
-        tokens_in = token_usage.get("prompt_tokens")
-        tokens_out = token_usage.get("completion_tokens")
-    return recorded, tokens_in, tokens_out
+    usage = normalize_usage(getattr(message, "usage_metadata", None) or {})
+    if usage.tokens_in is None and usage.tokens_out is None:
+        usage = normalize_usage((response.llm_output or {}).get("token_usage") or {})
+    return recorded, usage
 
 
 class AgentFlightCallbackHandler(BaseCallbackHandler):
@@ -113,15 +116,32 @@ class AgentFlightCallbackHandler(BaseCallbackHandler):
 
     ``run_name`` and ``metadata`` are used when the handler creates the run itself (no
     surrounding ``agentflight.run``). ``run_id`` holds the id of the last run it created.
+
+    ``agent_nodes`` opts graph nodes into the viewer's agents view: a collection of node
+    names, or a function ``(name, metadata) -> bool``. Matching node spans get
+    ``agentflight.agent.name`` (the node name), ``agentflight.agent.task`` /
+    ``agentflight.agent.model`` when the node's metadata sets those keys, and otherwise the
+    model of the node's first model call. Plain nodes (the default) are not agents, so
+    graphs with many nodes don't flood the view.
     """
 
     raise_error = False
     run_inline = True
 
-    def __init__(self, *, run_name: str | None = None, metadata: dict[str, Any] | None = None):
+    def __init__(
+        self,
+        *,
+        run_name: str | None = None,
+        metadata: dict[str, Any] | None = None,
+        agent_nodes: Collection[str] | Callable[[str, dict[str, Any]], bool] | None = None,
+    ):
         super().__init__()
         self.run_name = run_name
         self.metadata = metadata or {}
+        self.agent_nodes = agent_nodes
+        # Recorded spans -> recorded parent, and agent spans still waiting for a model.
+        self._parents: dict[UUID, UUID | None] = {}
+        self._needs_model: set[UUID] = set()
         self.run_id: str | None = None
         self._spans: dict[UUID, Span] = {}
         # Unrecorded LangChain runs -> nearest recorded ancestor (or None).
@@ -159,6 +179,9 @@ class AgentFlightCallbackHandler(BaseCallbackHandler):
             else:
                 context = None  # the current span, e.g. a surrounding agentflight.run
             attrs = {A.INTEGRATION: INTEGRATION, **attrs}
+            self._parents[run_id] = parent
+            if A.AGENT_NAME in attrs and A.AGENT_MODEL not in attrs:
+                self._needs_model.add(run_id)
             self._spans[run_id] = tracer.start_span(
                 name, context=context, attributes=sdk._finalize(attrs)
             )
@@ -175,6 +198,8 @@ class AgentFlightCallbackHandler(BaseCallbackHandler):
     ) -> None:
         with self._lock:
             self._skipped.pop(run_id, None)
+            self._parents.pop(run_id, None)
+            self._needs_model.discard(run_id)
             span = self._spans.pop(run_id, None)
         if span is None:
             return
@@ -192,6 +217,45 @@ class AgentFlightCallbackHandler(BaseCallbackHandler):
                 sdk._record_error(span, error)
         finally:
             span.end()
+
+    # -- agents -----------------------------------------------------------------------
+
+    def _is_agent(self, name: str, metadata: dict[str, Any]) -> bool:
+        nodes = self.agent_nodes
+        if nodes is None:
+            return False
+        try:
+            if callable(nodes):
+                return bool(nodes(name, metadata))
+            return name in nodes
+        except Exception:
+            logger.warning("agentflight: agent_nodes check failed for %r (ignored)", name)
+            return False
+
+    def _agent_attrs(self, name: str, metadata: dict[str, Any]) -> dict[str, Any]:
+        if not self._is_agent(name, metadata):
+            return {}
+        out: dict[str, Any] = {A.AGENT_NAME: name}
+        for key in (A.AGENT_TASK, A.AGENT_MODEL):
+            value = metadata.get(key)
+            if isinstance(value, str) and value:
+                out[key] = value
+        return out
+
+    def _note_model(self, parent_run_id: UUID | None, model: str) -> None:
+        """Give the nearest enclosing agent still without a model this call's model."""
+        with self._lock:
+            current = self._resolve(parent_run_id)
+            seen = 0
+            while current is not None and seen < 1000:
+                if current in self._needs_model:
+                    self._needs_model.discard(current)
+                    span = self._spans.get(current)
+                    if span is not None and model and model != "unknown":
+                        span.set_attribute(A.AGENT_MODEL, model)
+                    return
+                current = self._parents.get(current)
+                seen += 1
 
     # -- chains: the graph and its nodes ----------------------------------------------
 
@@ -227,6 +291,7 @@ class AgentFlightCallbackHandler(BaseCallbackHandler):
             inside_run = A.KIND in (getattr(current, "attributes", None) or {})
             if inside_run:
                 attrs: dict[str, Any] = {A.KIND: A.NODE, A.NODE_NAME: name}
+                attrs.update(self._agent_attrs(name, metadata))
                 attrs[A.NODE_INPUT] = sdk._Payload(_jsonable(inputs))
                 self._open(run_id, None, f"graph:{name}", attrs)
                 return
@@ -251,6 +316,7 @@ class AgentFlightCallbackHandler(BaseCallbackHandler):
         attrs = {
             A.KIND: A.NODE,
             A.NODE_NAME: name,
+            **self._agent_attrs(name, metadata),
             A.NODE_INPUT: sdk._Payload(_jsonable(inputs)),
         }
         step = metadata.get("langgraph_step")
@@ -284,6 +350,7 @@ class AgentFlightCallbackHandler(BaseCallbackHandler):
         if params:
             attrs[A.LLM_PARAMS] = sdk._Payload(params)
         self._open(run_id, parent_run_id, f"llm:{model}", attrs)
+        self._note_model(parent_run_id, model)
 
     def on_chat_model_start(
         self,
@@ -313,11 +380,16 @@ class AgentFlightCallbackHandler(BaseCallbackHandler):
         with self._lock:
             span = self._spans.get(run_id)
         if span is not None:
-            recorded, tokens_in, tokens_out = _usage(response)
-            if tokens_in is not None:
-                span.set_attribute(A.LLM_TOKENS_IN, int(tokens_in))
-            if tokens_out is not None:
-                span.set_attribute(A.LLM_TOKENS_OUT, int(tokens_out))
+            recorded, usage = _usage(response)
+            counts = (
+                (A.LLM_TOKENS_IN, usage.tokens_in),
+                (A.LLM_TOKENS_OUT, usage.tokens_out),
+                (A.LLM_CACHE_READ_TOKENS, usage.cache_read_tokens),
+                (A.LLM_CACHE_WRITE_TOKENS, usage.cache_write_tokens),
+            )
+            for key, value in counts:
+                if value is not None:
+                    span.set_attribute(key, value)
             self._close(run_id, {A.LLM_RESPONSE: recorded})
 
     def on_llm_end(self, response: Any, *, run_id: UUID, **kwargs: Any) -> None:

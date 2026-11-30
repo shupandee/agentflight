@@ -27,6 +27,11 @@ LLM_RESPONSE = "agentflight.llm.response"
 LLM_TOKENS_IN = "agentflight.llm.tokens_in"
 LLM_TOKENS_OUT = "agentflight.llm.tokens_out"
 LLM_COST_USD = "agentflight.llm.cost_usd"
+# Sub-counts of LLM_TOKENS_IN, which is always the total input including cached tokens:
+# input read from the provider's prompt cache, and input written to it. Non-negative
+# integers; absent when the provider didn't report them (never 0 by default).
+LLM_CACHE_READ_TOKENS = "agentflight.llm.cache_read_tokens"
+LLM_CACHE_WRITE_TOKENS = "agentflight.llm.cache_write_tokens"
 LLM_PARAMS = "agentflight.llm.params"
 
 # Which integration produced a span (e.g. "openai", "langgraph"); unset for manual calls.
@@ -48,6 +53,17 @@ NODE_NAME = "agentflight.node.name"
 NODE_STEP = "agentflight.node.step"
 NODE_INPUT = "agentflight.node.input"
 NODE_OUTPUT = "agentflight.node.output"
+
+# Agents: a ``node`` span with AGENT_NAME is an agent (lead agent, worker, sub-agent) and
+# gets a box in the agents view. The rest are optional. None of these are protected from
+# server-side redaction. An agent's prompt and final report are NODE_INPUT / NODE_OUTPUT.
+AGENT_PREFIX = "agentflight.agent."
+AGENT_NAME = "agentflight.agent.name"  # required marker
+AGENT_TASK = "agentflight.agent.task"  # short human title of the assigned task
+AGENT_MODEL = "agentflight.agent.model"  # model the agent ran on
+# Span id of the tool call / step (in the parent agent) that launched this agent. Used when
+# the agent node isn't nested under it (e.g. posted under the run's root span).
+AGENT_LAUNCH_SPAN_ID = "agentflight.agent.launch_span_id"
 
 ERROR_TYPE = "agentflight.error.type"
 ERROR_MESSAGE = "agentflight.error.message"

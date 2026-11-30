@@ -27,6 +27,7 @@ from typing import Any, TypeVar
 
 from agentflight import attributes as A
 from agentflight import sdk
+from agentflight.usage import normalize_usage
 
 logger = logging.getLogger("agentflight")
 
@@ -98,16 +99,24 @@ def _rebuild(recorded: Any) -> Any:
 
 
 def _record(call: sdk.LLMCall, model: str, response: Any, cost: CostFn | None) -> None:
-    usage = _get(response, "usage")
-    tokens_in = _get(usage, "prompt_tokens") if usage is not None else None
-    tokens_out = _get(usage, "completion_tokens") if usage is not None else None
+    # prompt_tokens includes cached tokens; prompt_tokens_details.cached_tokens is the
+    # cache-read sub-count (agentflight.usage).
+    usage = normalize_usage(_get(response, "usage"))
+    tokens_in, tokens_out = usage.tokens_in, usage.tokens_out
     cost_usd = None
     if cost is not None:
         try:
             cost_usd = cost(model, tokens_in, tokens_out)
         except Exception:
             logger.warning("agentflight: cost function failed (ignored)", exc_info=True)
-    call.record(_as_json(response), tokens_in=tokens_in, tokens_out=tokens_out, cost_usd=cost_usd)
+    call.record(
+        _as_json(response),
+        tokens_in=tokens_in,
+        tokens_out=tokens_out,
+        cost_usd=cost_usd,
+        cache_read_tokens=usage.cache_read_tokens,
+        cache_write_tokens=usage.cache_write_tokens,
+    )
 
 
 def _wrap(create: Callable[..., Any], cost: CostFn | None) -> Callable[..., Any]:

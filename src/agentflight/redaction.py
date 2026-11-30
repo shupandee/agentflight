@@ -62,6 +62,8 @@ PROTECTED = frozenset(
         A.LLM_MODEL,
         A.LLM_TOKENS_IN,
         A.LLM_TOKENS_OUT,
+        A.LLM_CACHE_READ_TOKENS,
+        A.LLM_CACHE_WRITE_TOKENS,
         A.LLM_COST_USD,
         A.TOOL_NAME,
         A.NODE_NAME,

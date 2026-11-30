@@ -225,3 +225,88 @@ def test_graph_run_is_stored_with_totals(recorded: TestClient) -> None:
     assert (run["tokens_in"], run["tokens_out"]) == (32, 14)
     node = next(e for e in run["events"] if e["kind"] == "node")
     assert isinstance(node["attributes"][A.NODE_INPUT], dict)
+
+
+def cached_react_agent() -> Any:
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        from langgraph.prebuilt import create_react_agent
+
+    model = ToolCallingFake(
+        responses=[
+            AIMessage(
+                content="",
+                tool_calls=[{"name": "get_weather", "args": {"city": "Delhi"}, "id": "t1"}],
+                usage_metadata={
+                    "input_tokens": 5_000,
+                    "output_tokens": 5,
+                    "total_tokens": 5_005,
+                    "input_token_details": {"cache_read": 4_000, "cache_creation": 600},
+                },
+            ),
+            AIMessage(
+                content="31C.",
+                usage_metadata={"input_tokens": 20, "output_tokens": 9, "total_tokens": 29},
+            ),
+        ]
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        return create_react_agent(model, [get_weather])
+
+
+def test_plain_nodes_are_not_agents_by_default(memory_exporter: InMemorySpanExporter) -> None:
+    react_agent().invoke(
+        {"messages": [("user", "Weather in Delhi?")]},
+        config={"callbacks": [AgentFlightCallbackHandler()]},
+    )
+    assert spans(memory_exporter, A.NODE)
+    assert all(A.AGENT_NAME not in s.attributes for s in spans(memory_exporter, A.NODE))
+
+
+def test_agent_nodes_opt_in_with_model_and_cache_tokens(
+    memory_exporter: InMemorySpanExporter,
+) -> None:
+    cached_react_agent().invoke(
+        {"messages": [("user", "Weather in Delhi?")]},
+        config={"callbacks": [AgentFlightCallbackHandler(agent_nodes={"agent"})]},
+    )
+    agents = [s for s in spans(memory_exporter, A.NODE) if A.AGENT_NAME in s.attributes]
+    assert agents and {s.attributes[A.AGENT_NAME] for s in agents} == {"agent"}
+    llm = sorted(spans(memory_exporter, A.LLM), key=lambda s: s.start_time)
+    model = llm[0].attributes[A.LLM_MODEL]
+    assert model == "ToolCallingFake"
+    assert all(s.attributes[A.AGENT_MODEL] == model for s in agents)
+    # usage_metadata.input_tokens already includes cache; details are the sub-counts.
+    assert llm[0].attributes[A.LLM_TOKENS_IN] == 5_000
+    assert llm[0].attributes[A.LLM_CACHE_READ_TOKENS] == 4_000
+    assert llm[0].attributes[A.LLM_CACHE_WRITE_TOKENS] == 600
+    assert A.LLM_CACHE_READ_TOKENS not in llm[1].attributes
+    tools_nodes = [
+        s for s in spans(memory_exporter, A.NODE) if s.attributes.get(A.NODE_NAME) == "tools"
+    ]
+    assert tools_nodes and all(A.AGENT_NAME not in s.attributes for s in tools_nodes)
+
+
+def test_agent_nodes_callable_and_metadata_task(memory_exporter: InMemorySpanExporter) -> None:
+    def pick(name: str, metadata: dict[str, Any]) -> bool:
+        return name == "add_one"
+
+    def boom(name: str, metadata: dict[str, Any]) -> bool:
+        raise RuntimeError("bad predicate")
+
+    counter_graph().invoke(
+        {"x": 1},
+        config={
+            "callbacks": [AgentFlightCallbackHandler(agent_nodes=pick)],
+            "metadata": {"agentflight.agent.task": "Count up"},
+        },
+    )
+    agents = [s for s in spans(memory_exporter, A.NODE) if A.AGENT_NAME in s.attributes]
+    assert [s.attributes[A.AGENT_NAME] for s in agents] == ["add_one"]
+    assert agents[0].attributes[A.AGENT_TASK] == "Count up"
+    # A predicate that raises never breaks the graph; the node is just not an agent.
+    out = counter_graph().invoke(
+        {"x": 1}, config={"callbacks": [AgentFlightCallbackHandler(agent_nodes=boom)]}
+    )
+    assert out["x"] > 1
