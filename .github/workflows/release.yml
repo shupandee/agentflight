@@ -3,11 +3,25 @@
 # PyPI trusts this workflow's OIDC token, so no API token is stored anywhere. The
 # publisher must be registered on PyPI first (repository shupandee/agentflight, workflow
 # release.yml, environment pypi).
+#
+# Dry run: start it by hand (Actions > release > Run workflow, or
+# `gh workflow run release.yml --ref <branch> -f version=X.Y.Z`) on any branch. It runs
+# the same CI, build, release smoke test and artifact hand-off as a release, verifies the
+# downloaded artifacts' SHA-256 sums the way publish does, and stops there: the publish
+# job only runs for a pushed v* tag, so a dry run never needs the pypi approval and never
+# touches PyPI.
 name: release
 
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Dry run only (never uploads). Optional: fail unless the package version is this, e.g. 0.4.1"
+        required: false
+        default: ""
+        type: string
 
 permissions: {}
 
@@ -25,15 +39,25 @@ jobs:
     outputs:
       sums: ${{ steps.hashes.outputs.sums }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - run: pip install build twine
-      - name: The tag matches the package version
+      - name: The tag (or the dry run's expected version) matches the package version
+        env:
+          EVENT: ${{ github.event_name }}
+          EXPECTED: ${{ inputs.version }}
         run: |
           version=$(python -c "import re, pathlib; print(re.search(r'__version__ = \"([^\"]+)\"', pathlib.Path('src/agentflight/__init__.py').read_text())[1])")
-          test "$GITHUB_REF_NAME" = "v$version" || { echo "tag $GITHUB_REF_NAME != v$version"; exit 1; }
+          if [ "$EVENT" = "push" ]; then
+            test "$GITHUB_REF_NAME" = "v$version" || { echo "tag $GITHUB_REF_NAME != v$version"; exit 1; }
+          else
+            echo "dry run of $version on $GITHUB_REF_NAME ($GITHUB_SHA); nothing will be uploaded"
+            if [ -n "$EXPECTED" ]; then
+              test "$EXPECTED" = "$version" || { echo "expected version $EXPECTED != $version"; exit 1; }
+            fi
+          fi
       - run: python -m build
       # twine check --strict, LICENSE and License-Expression in both artifacts, then the
       # built wheel in a fresh venv: the end-to-end test and scripts/smoke_installed.py.
@@ -44,16 +68,51 @@ jobs:
         run: |
           cd dist && sha256sum * | tee ../SHA256SUMS
           { echo "sums<<EOF"; cat ../SHA256SUMS; echo EOF; } >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@v4
+      # upload-artifact v7 and download-artifact v8 are the matching pair (released
+      # together); change them together, since publish checks the handed-over files.
+      - uses: actions/upload-artifact@v7
         with:
           name: dist
           path: dist/
           if-no-files-found: error
 
+  # workflow_dispatch only: the publish job's hand-off and checks, without the upload.
+  dry-run:
+    if: github.event_name == 'workflow_dispatch'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist/
+      - name: The artifacts are the ones the build job tested
+        env:
+          SUMS: ${{ needs.build.outputs.sums }}
+        run: |
+          test -n "$SUMS"
+          cd dist && printf '%s\n' "$SUMS" | sha256sum --check --strict
+          test "$(ls | wc -l)" -eq "$(printf '%s\n' "$SUMS" | wc -l)"
+      - name: Stop before the PyPI upload
+        env:
+          SUMS: ${{ needs.build.outputs.sums }}
+        run: |
+          {
+            echo "## Release dry run: nothing uploaded"
+            echo
+            echo "A tagged release would upload exactly these tested files:"
+            echo
+            echo '```'
+            printf '%s\n' "$SUMS"
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
   # Uploads the artifacts the build job tested, never a rebuild. The pypi environment
   # (named in the PyPI Trusted Publisher) has a required reviewer: this job waits for an
-  # approval in the Actions UI before it starts.
+  # approval in the Actions UI before it starts. Only ever for a pushed v* tag.
   publish:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: build
     runs-on: ubuntu-latest
     environment:
@@ -62,7 +121,7 @@ jobs:
     permissions:
       id-token: write  # Trusted Publishing; nothing else
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: dist
           path: dist/
