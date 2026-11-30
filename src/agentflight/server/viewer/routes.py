@@ -262,7 +262,25 @@ def run_page(request: Request, db: DB, run_id: str, span: str | None = None) -> 
         event = service.get_event(db, run_id, span)
         if event is None and not page["events"]:
             return _render(request, "not_found.html", status_code=404, what="span")
-        focus = {"span_id": span, "event": event.model_dump() if event else None}
+        settings: Settings = request.app.state.settings
+        abandoned = _abandoned_before(request)
+        box = agents.box_for_span(
+            db,
+            run_id,
+            span,
+            max_spans=settings.max_agent_view_spans,
+            abandoned_before_ns=abandoned,
+        )
+        if box is None:  # a plain span, or a run over the agents-view cap
+            run_status = page["run"]["status"]
+            box = {
+                "type": "pending" if event is None else "span",
+                "status": agents.span_status(event.status, event.end_time_ns, run_status)
+                if event is not None
+                else ("running" if run_status == "running" else "unknown"),
+                "errors": 0,
+            }
+        focus = {"span_id": span, "event": event.model_dump() if event else None, "box": box}
     root = None
     root_span_id = page["run"].get("root_span_id")
     if root_span_id:

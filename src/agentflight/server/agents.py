@@ -96,6 +96,17 @@ class _Totals:
         self.failures |= other.failures
 
 
+def span_status(status: str | None, end_time_ns: int | None, run_status: str) -> str:
+    """A box's status: the span's, or ``running`` / ``unknown`` while it hasn't ended."""
+    if end_time_ns is None:
+        return "running" if run_status == "running" else "unknown"
+    return _EVENT_STATUS.get(status or "", "unknown")
+
+
+def _tokens(t: _Totals) -> int:
+    return t.tokens_in + t.tokens_out
+
+
 def _text(value: Any) -> str | None:
     if value is None:
         return None
@@ -179,9 +190,11 @@ def agents_view(
 
     # -- which node spans get a box --------------------------------------------------
     boxes: dict[str, dict[str, Any]] = {}
+    plain_nodes = 0
     for span_id, name, task, model, launch, redacted_raw, truncated_raw in node_rows:
         redacted = _json_keys(redacted_raw)
         is_agent = name is not None or A.AGENT_NAME in redacted
+        plain_nodes += not is_agent
         if not is_agent and not all_nodes:
             continue
         values = {"name": name, "task": task, "model": model, "launch_span_id": launch}
@@ -316,8 +329,25 @@ def agents_view(
         if up is not None and key != MAIN:
             inclusive[up].add(inclusive[key])
 
+    # Own totals: the box's spans and those of plain node boxes below it, without the
+    # subtrees of its sub-agents (and of pending groups, which are agents waiting for their
+    # node). With "show all nodes" off there are no node boxes, so this is just ``own``.
+    agent_own: dict[str, _Totals] = {}
+    for key in reversed(visit):
+        mine = _Totals()
+        mine.add(own.get(key, _Totals()))
+        for kid in children.get(key, []):
+            if boxes.get(kid, {}).get("type") == "node":
+                mine.add(agent_own.get(kid, _Totals()))
+        agent_own[key] = mine
+
     def total(key: str) -> _Totals:
         return inclusive.get(key) or _Totals()
+
+    run_tokens = _tokens(total(MAIN))
+
+    def share(tokens: int) -> float:
+        return round(tokens / run_tokens, 4) if run_tokens else 0.0
 
     # -- linked child runs -------------------------------------------------------------
     child_count = count_child_runs(session, run_id)
@@ -326,9 +356,10 @@ def agents_view(
     )
 
     # -- output ------------------------------------------------------------------------
-    def common(key: str, t: _Totals) -> dict[str, Any]:
+    def counts(t: _Totals) -> dict[str, Any]:
         fresh, inconsistent = new_input(t.tokens_in, t.cache_read, t.cache_write)
         return {
+            "tokens": _tokens(t),
             "tokens_in": t.tokens_in,
             "tokens_out": t.tokens_out,
             "tokens_cache_read": t.cache_read,
@@ -340,6 +371,17 @@ def agents_view(
             "errors": len(t.failures),
             "error_events": t.error_events,
             "span_count": t.spans,
+        }
+
+    def common(key: str, t: _Totals) -> dict[str, Any]:
+        """Inclusive counts at the top level, own counts under ``own``, and both shares
+        of the run's tokens (0-1)."""
+        mine = agent_own.get(key, _Totals())
+        return {
+            **counts(t),
+            "own": counts(mine),
+            "share": share(_tokens(t)),
+            "own_share": share(_tokens(mine)),
         }
 
     out: dict[str, dict[str, Any]] = {}
@@ -375,10 +417,7 @@ def agents_view(
         if model is None and own.get(key) and own[key].models:
             model = own[key].models.most_common(1)[0][0]
             inferred = True
-        if r.end_time_ns is None:
-            status = "running" if run_status == "running" else "unknown"
-        else:
-            status = _EVENT_STATUS.get(r.status, "unknown")
+        status = span_status(r.status, r.end_time_ns, run_status)
         out[key] = {
             "id": key,
             "type": box["type"],
@@ -434,6 +473,20 @@ def agents_view(
         fresh, inconsistent = new_input(
             child.tokens_in, child.tokens_cache_read, child.tokens_cache_write
         )
+        run_counts = {
+            "tokens": child.tokens_in + child.tokens_out,
+            "tokens_in": child.tokens_in,
+            "tokens_out": child.tokens_out,
+            "tokens_cache_read": child.tokens_cache_read,
+            "tokens_cache_write": child.tokens_cache_write,
+            "tokens_new_input": fresh,
+            "cache_counts_exceed_input": inconsistent,
+            "llm_calls": child.llm_calls,
+            "tool_calls": child.tool_calls,
+            "errors": child.errors,
+            "error_events": child.error_events,
+            "span_count": child.event_count,
+        }
         out[key] = {
             "id": key,
             "type": "run",
@@ -453,17 +506,11 @@ def agents_view(
             "start_time_ns": child.start_time_ns,
             "end_time_ns": child.end_time_ns,
             "duration_ms": child.duration_ms,
-            "tokens_in": child.tokens_in,
-            "tokens_out": child.tokens_out,
-            "tokens_cache_read": child.tokens_cache_read,
-            "tokens_cache_write": child.tokens_cache_write,
-            "tokens_new_input": fresh,
-            "cache_counts_exceed_input": inconsistent,
-            "llm_calls": child.llm_calls,
-            "tool_calls": child.tool_calls,
-            "errors": child.errors,
-            "error_events": child.error_events,
-            "span_count": child.event_count,
+            # A linked run's totals are its own run's, not part of this run's: no share.
+            **run_counts,
+            "own": dict(run_counts),
+            "share": None,
+            "own_share": None,
             "redacted": [],
             "truncated": [],
         }
@@ -473,8 +520,8 @@ def agents_view(
     def sort_key(key: str) -> tuple[Any, ...]:
         box = out[key]
         start = box["start_time_ns"] if box["start_time_ns"] is not None else 2**63
-        if sort == "tokens":
-            return (-(box["tokens_in"] + box["tokens_out"]), start, key)
+        if sort == "tokens":  # own tokens, so a parent doesn't outrank its workers
+            return (-box["own"]["tokens"], -box["tokens"], start, key)
         if sort == "errors":
             return (-box["errors"], -box["error_events"], start, key)
         return (start, key)
@@ -503,6 +550,7 @@ def agents_view(
         "agent_count": agent_count,
         "pending_count": len(pending_ids),
         "node_count": sum(1 for b in ordered if b["type"] == "node"),
+        "plain_node_count": plain_nodes,
         "child_run_count": child_count,
         "child_runs_shown": len(linked),
         "all_nodes": all_nodes,
@@ -512,26 +560,54 @@ def agents_view(
 
 
 def highlights(view: dict[str, Any]) -> dict[str, Any]:
-    """What the summary bar shows: failed boxes, the box with the most tokens and its
-    share of the run, and each box's token share (0-1000, for the share bars)."""
+    """What the summary bar shows: failed boxes, and the box with the most **own** tokens
+    (its spans without its sub-agents', so a parent doesn't outrank its workers) with its
+    own share of the run; plus each box's own and inclusive share (0-1000, for the bars)."""
     boxes = view["agents"]
-    main = boxes[0] if boxes else None
-    run_tokens = (main["tokens_in"] + main["tokens_out"]) if main else 0
-    candidates = [b for b in boxes if b["type"] in ("agent", "pending", "node")]
+    candidates = [b for b in boxes if b["type"] in ("root", "agent", "pending", "node")]
     failed = [b for b in boxes if b["type"] != "root" and b["status"] == "error"]
-    top = max(candidates, key=lambda b: b["tokens_in"] + b["tokens_out"], default=None)
-    if top is not None and top["tokens_in"] + top["tokens_out"] == 0:
+    top = max(candidates, key=lambda b: (b["own"]["tokens"], b["type"] != "root"), default=None)
+    if top is not None and top["own"]["tokens"] == 0:
         top = None
-    share: dict[str, int] = {}
-    for b in boxes:
-        tokens = b["tokens_in"] + b["tokens_out"]
-        share[b["id"]] = min(1000, round(1000 * tokens / run_tokens)) if run_tokens else 0
+
+    def bar(value: float | None) -> int:
+        return min(1000, round(1000 * value)) if value else 0
+
     return {
         "failed": failed,
         "top": top,
-        "top_share_pct": round(100 * (top["tokens_in"] + top["tokens_out"]) / run_tokens)
-        if top and run_tokens
-        else None,
-        "share": share,
+        "top_share_pct": round(100 * top["own_share"]) if top is not None else None,
+        "share": {b["id"]: bar(b["share"]) for b in boxes},
+        "own_share": {b["id"]: bar(b["own_share"]) for b in boxes},
         "running": [b for b in boxes if b["type"] != "root" and b["status"] == "running"],
     }
+
+
+def box_for_span(
+    session: Session,
+    run_id: str,
+    span_id: str,
+    *,
+    max_spans: int,
+    abandoned_before_ns: int | None = None,
+) -> dict[str, Any] | None:
+    """The agents-view box of ``span_id`` (an agent, a plain node or a pending group's
+    missing parent), as the Agents tab shows it; None if it isn't a box or the run is
+    over the cap."""
+    try:
+        view = agents_view(
+            session,
+            run_id,
+            max_spans=max_spans,
+            all_nodes=True,
+            abandoned_before_ns=abandoned_before_ns,
+        )
+    except AgentsTooLarge:
+        return None
+    if view is None:
+        return None
+    boxes: list[dict[str, Any]] = view["agents"]
+    for box in boxes:
+        if box["type"] in ("agent", "node", "pending") and box["span_id"] == span_id:
+            return box
+    return None

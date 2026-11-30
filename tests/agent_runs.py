@@ -164,7 +164,7 @@ def ten_agent_run(run_id: str, child_run_id: str) -> tuple[list[dict[str, Any]],
         message: str | None = None,
         nested_parent: str | None = None,
     ) -> str:
-        launch = b.tool(launch_parent, "Task")
+        launch = b.tool(launch_parent, "Agent")
         parent = nested_parent if nested_parent else root
         agent = b.agent(
             parent,
@@ -211,16 +211,27 @@ def ten_agent_run(run_id: str, child_run_id: str) -> tuple[list[dict[str, Any]],
     reviewer = worker(
         "code-reviewer", "Review the diff for regressions", root, llm=3, tools=4, scale=8_000
     )
-    ids["child_anchor"] = b.tool(reviewer, "Task")
-    impl = worker("implementer", "Implement token rotation", root, llm=6, tools=12, scale=21_000)
-    # Hook shape, nested: under the root, launched from a Task call inside "implementer".
-    for name, task, model in (
-        ("db-migrator", "Write migration 0007 for session tokens", "claude-haiku-4"),
-        ("docs-writer", None, None),  # its side files were missing: name only
+    ids["child_anchor"] = b.tool(reviewer, "Agent")
+    impl = worker("implementer", "Implement token rotation", root, llm=4, tools=12, scale=8_000)
+    # Hook shape, nested: under the root, launched from an Agent call inside "implementer"
+    # (Claude Code names its launching tool "Agent"; older versions "Task"). db-migrator
+    # does most of the implementer's work: more own tokens than its parent.
+    for name, task, model, calls in (
+        ("db-migrator", "Write migration 0007 for session tokens", "claude-haiku-4", 4),
+        ("docs-writer", None, None, 1),  # its side files were missing: name only
     ):
-        launch = b.tool(impl, "Task")
+        launch = b.tool(impl, "Agent")
         agent = b.agent(root, name, task=task, model=model, launch=launch)
-        b.llm(agent, 15_000, 900, cache_read=12_000, cache_write=600, model="claude-haiku-4")
+        for i in range(calls):
+            tokens = 15_000 if calls == 1 else 52_000 + 6_000 * i
+            b.llm(
+                agent,
+                tokens,
+                900,
+                cache_read=tokens - 3_000,
+                cache_write=600,
+                model="claude-haiku-4",
+            )
         b.tool(agent, "Edit")
         ids[name] = agent
     audit = worker("security-audit", "Audit token storage", root, llm=2, tools=3, scale=5_000)

@@ -20,7 +20,7 @@
     {%- if highlights.failed %} · <span class="bad"><strong>{{ highlights.failed | length }}</strong> failed:</span> {% for b in highlights.failed[:3] %}<span class="failed-name">{{ b.name or b.span_id or b.run_id }}</span>{{ ", " if not loop.last else "" }}{% endfor %}{{ " +%d" % (highlights.failed | length - 3) if highlights.failed | length > 3 else "" }}
     {%- else %} · <span class="good">none failed</span>
     {%- endif %}
-    {%- if highlights.top %} · most tokens: <strong>{{ highlights.top.name or highlights.top.span_id }}</strong> — {{ (highlights.top.tokens_in + highlights.top.tokens_out) | compact }}{{ " (%d%% of run)" % highlights.top_share_pct if highlights.top_share_pct is not none else "" }}
+    {%- if highlights.top %} · most own tokens: <strong>{{ "main" if highlights.top.type == "root" else (highlights.top.name or highlights.top.span_id) }}</strong> — {{ highlights.top.own.tokens | compact }}{{ " (%d%% of run)" % highlights.top_share_pct if highlights.top_share_pct is not none else "" }} <span class="muted">(without sub-agents)</span>
     {%- endif %}
     {%- if view.pending_count %} · {{ view.pending_count }} running group{{ "s" if view.pending_count != 1 else "" }} (node not received yet)
     {%- endif %}
@@ -38,7 +38,11 @@
 {% endfor %}
 </ul>
 {% if view.agent_count == 0 and not view.pending_count and not (all_nodes and view.node_count) %}
-<p class="agents-empty muted">No sub-agents in this run.{% if not all_nodes %} Agents are <code>node</code> spans marked with <code>agentflight.agent.name</code> (recorded by <code>agentflight.agent()</code>, or LangGraph's <code>agent_nodes=</code>).{% endif %}</p>
+<section class="agents-empty" role="note">
+  <h2>No agents recorded in this run</h2>
+  <p>Agents are <code>node</code> spans marked with <code>agentflight.agent.name</code> (recorded by <code>agentflight.agent()</code>, LangGraph's <code>agent_nodes=</code>, or a hook that sets it). Runs recorded before 0.5.0 have none; everything the run recorded is in the <code>main</code> box above and on the <a href="/ui/runs/{{ run.id }}">timeline</a>.</p>
+  {% if view.plain_node_count and not all_nodes %}<p>This run has {{ view.plain_node_count | number }} plain node span{{ "s" if view.plain_node_count != 1 else "" }}: <a class="show-nodes" href="/ui/runs/{{ run.id }}/agents?{{ {'all_nodes': 'true', 'sort': sort if sort != 'start' else None} | qs }}">show all nodes</a>.</p>{% endif %}
+</section>
 {% endif %}
 {% if view.child_run_count > view.child_runs_shown %}
 <p class="muted">First {{ view.child_runs_shown }} of {{ view.child_run_count | number }} linked runs shown · <a href="/ui?{{ {'parent': run.id} | qs }}">see all</a></p>

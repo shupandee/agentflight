@@ -494,8 +494,13 @@ def test_agents_view_in_a_real_browser(server: str, browser: object) -> None:
     sync_api.expect(boxes).to_have_count(13)  # main, 10 agents, 1 running group, 1 linked run
     summary = page.inner_text("section.agents-summary")
     assert "10 agents" in summary and "1 failed: test-runner" in summary
-    assert "most tokens: implementer" in summary
+    # Own tokens: the worker db-migrator outranks its parent implementer.
+    assert "most own tokens: db-migrator" in summary
     assert page.locator("div.abox.s-error").count() == 1
+    border = "el => getComputedStyle(el).borderLeftColor"
+    error_border = page.locator("div.abox.s-error").evaluate(border)
+    ok_border = page.locator("div.abox.t-agent.s-ok").first.evaluate(border)
+    assert error_border != ok_border
     assert page.locator("div.abox.t-pending").count() == 1
     assert page.locator("div.abox.t-run").count() == 1
     assert "new input" in page.inner_text("ul.atree")
@@ -508,9 +513,17 @@ def test_agents_view_in_a_real_browser(server: str, browser: object) -> None:
         page.screenshot(path=f"{shots}/agents-view-10-agents.png", full_page=True)
 
     # A box opens the timeline filtered to that agent, with its prompt and output on top.
+    test_runner_bg = page.locator("div.abox.s-error").evaluate(
+        "el => getComputedStyle(el).backgroundColor"
+    )
     page.click("div.abox.s-error a.aname")
     page.wait_for_url(f"{server}/ui/runs/{run_id}?span={ids['test-runner']}")
     focus = page.inner_text("section.focus")
+    # The header card is coloured like the failed agent's box: the error border.
+    card = page.locator("section.focus")
+    assert "s-error" in (card.get_attribute("class") or "").split()
+    assert card.evaluate(border) == error_border
+    assert test_runner_bg == card.evaluate("el => getComputedStyle(el).backgroundColor")
     assert "test-runner" in focus and "prompt" in focus.lower() and "3 tests failed" in focus
     rows = page.locator("table.events tbody tr[data-depth]")
     assert rows.count() == 8  # the agent node, 2 llm calls and 5 tool calls

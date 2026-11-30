@@ -49,12 +49,13 @@
   {% endif %}
 </section>
 {% if focus %}
+{% from "_status.html" import box_class %}
 {% set fe = focus.event %}
-<section class="focus" aria-label="Agent">
+<section class="focus {{ box_class(focus.box) }}" aria-label="Agent">
   {% if fe %}
   {% set fa = fe.attributes %}
   <h2>{% if fa.get("agentflight.agent.name") is not none %}Agent <span class="aname">{{ fa.get("agentflight.agent.name") }}</span>{% else %}<span class="kind kind-{{ fe.kind }}">{{ fe.kind }}</span> {{ fe.name }}{% endif %}
-    <span class="status st-{{ 'error' if fe.status == 'error' else ('ok' if fe.status == 'ok' else 'unknown') }}">{{ fe.status }}</span>
+    <span class="status st-{{ focus.box.status }}">{{ focus.box.status }}</span>
     <span class="muted">· {{ subtree_count | number }} event{% if subtree_count != 1 %}s{% endif %} in this subtree</span></h2>
   {% if fa.get("agentflight.agent.task") is not none %}<p class="atask-full">{{ fa.get("agentflight.agent.task") }}</p>{% endif %}
   {% if fa.get("agentflight.agent.model") is not none %}<p class="muted">model {{ fa.get("agentflight.agent.model") }}</p>{% endif %}

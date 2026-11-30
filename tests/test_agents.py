@@ -160,15 +160,17 @@ def test_nested_shape_parent_is_nearest_agent_ancestor(client: TestClient) -> No
     assert_main_matches_run(client, view)
 
 
-def test_hook_shape_parent_comes_from_launch_span(client: TestClient) -> None:
-    """Every agent node under the root, linked to its launcher by launch_span_id."""
+@pytest.mark.parametrize("tool", ["Task", "Agent", "spawn_subagent"])
+def test_hook_shape_parent_comes_from_launch_span(client: TestClient, tool: str) -> None:
+    """Every agent node under the root, linked to its launcher by launch_span_id. The
+    launching tool's name doesn't matter (Claude Code: "Agent", older: "Task")."""
     b = Builder(RUN)
     root = b.run("r")
-    t1 = b.tool(root, "Task")
+    t1 = b.tool(root, tool)
     lead = b.agent(root, "lead", launch=t1)
-    t2 = b.tool(lead, "Task")
+    t2 = b.tool(lead, tool)
     worker = b.agent(root, "worker", launch=t2)
-    t3 = b.tool(worker, "Task")
+    t3 = b.tool(worker, tool)
     grand = b.agent(root, "grandchild", launch=t3)
     b.llm(grand, 7, 1)
     post(client, b.spans)
@@ -176,8 +178,104 @@ def test_hook_shape_parent_comes_from_launch_span(client: TestClient) -> None:
     assert boxes["lead"]["parent"] == "main"
     assert boxes["worker"]["parent"] == lead
     assert boxes["grandchild"]["parent"] == worker
-    assert boxes["lead"]["launched_from"] == {"span_id": t1, "name": "tool:Task"}
+    assert boxes["lead"]["launched_from"] == {"span_id": t1, "name": f"tool:{tool}"}
     assert boxes["lead"]["tokens_in"] == 7
+    assert boxes["lead"]["own"]["tokens_in"] == 0
+
+
+@pytest.mark.parametrize("tool", ["Task", "Agent"])
+def test_nested_shape_with_any_tool_name(client: TestClient, tool: str) -> None:
+    b = Builder(RUN)
+    root = b.run("r")
+    lead = b.agent(root, "lead")
+    worker = b.agent(b.tool(lead, tool), "worker")
+    b.llm(worker, 10, 1)
+    post(client, b.spans)
+    boxes = by_name(agents(client))
+    assert boxes["worker"]["parent"] == lead and boxes["lead"]["tokens_in"] == 10
+
+
+# -- own vs inclusive ------------------------------------------------------------------
+
+
+def nested_heavy_child(b: Builder) -> dict[str, str]:
+    """lead (own 1,100) -> worker (own 50,500) -> helper (own 2,200); plus a sibling
+    "solo" (own 20,000) at the top level and 300 tokens directly in the run."""
+    root = b.run("r")
+    b.llm(root, 200, 100)
+    lead = b.agent(root, "lead")
+    b.llm(lead, 1_000, 100, cache_read=800)
+    worker = b.agent(b.tool(lead, "Agent"), "worker")
+    b.llm(worker, 50_000, 500, cache_read=45_000, cache_write=1_000)
+    b.tool(worker, "Bash", status="error")
+    helper = b.agent(b.tool(worker, "Agent"), "helper")
+    b.llm(helper, 2_000, 200)
+    solo = b.agent(root, "solo")
+    b.llm(solo, 19_000, 1_000)
+    return {"root": root, "lead": lead, "worker": worker, "helper": helper, "solo": solo}
+
+
+def test_own_and_inclusive_totals(client: TestClient) -> None:
+    b = Builder(RUN)
+    nested_heavy_child(b)
+    post(client, b.spans)
+    view = agents(client)
+    boxes = by_name(view)
+    lead, worker, helper = boxes["lead"], boxes["worker"], boxes["helper"]
+    # Inclusive at the top level, own (without sub-agents' subtrees) under "own".
+    assert (lead["tokens_in"], lead["tokens_out"], lead["tokens"]) == (53_000, 800, 53_800)
+    assert (lead["own"]["tokens_in"], lead["own"]["tokens_out"]) == (1_000, 100)
+    assert lead["own"]["tokens"] == 1_100 and lead["own"]["llm_calls"] == 1
+    assert lead["own"]["tool_calls"] == 1  # its launching tool call is its own
+    assert lead["own"]["tokens_cache_read"] == 800 and lead["tokens_cache_read"] == 45_800
+    assert lead["own"]["errors"] == 0 and lead["errors"] == 1
+    assert worker["tokens"] == 52_700 and worker["own"]["tokens"] == 50_500
+    assert worker["own"]["tokens_cache_write"] == 1_000 and worker["own"]["errors"] == 1
+    assert worker["own"]["tokens_new_input"] == 4_000
+    assert helper["tokens"] == helper["own"]["tokens"] == 2_200
+    main = view["agents"][0]
+    assert main["tokens"] == 74_100 and main["own"]["tokens"] == 300
+    # Shares of the run's tokens (0-1): inclusive and own.
+    assert main["share"] == 1.0
+    assert lead["share"] == round(53_800 / 74_100, 4)
+    assert lead["own_share"] == round(1_100 / 74_100, 4)
+    assert worker["own_share"] == round(50_500 / 74_100, 4)
+    # Own totals of every box add up to the run's.
+    for key in ("tokens_in", "tokens_out", "llm_calls", "tool_calls", "span_count"):
+        assert sum(b["own"][key] for b in view["agents"]) == main[key], key
+    assert_main_matches_run(client, view)
+
+
+def test_own_totals_with_all_nodes_count_plain_nodes_as_their_agents(
+    client: TestClient,
+) -> None:
+    b = Builder(RUN)
+    root = b.run("r")
+    lead = b.agent(root, "lead")
+    step = b.span(lead, "node", "plan", attrs={A.NODE_NAME: "plan"})
+    b.llm(step, 400, 40)
+    worker = b.agent(b.tool(step, "Agent"), "worker")
+    b.llm(worker, 9_000, 90)
+    post(client, b.spans)
+    for all_nodes in (False, True):
+        boxes = by_name(agents(client, all_nodes=str(all_nodes).lower()))
+        assert boxes["lead"]["own"]["tokens"] == 440, all_nodes
+        assert boxes["lead"]["tokens"] == 9_530
+        assert boxes["worker"]["parent"] == lead or boxes["worker"]["parent"] == step
+    boxes = by_name(agents(client, all_nodes="true"))
+    assert boxes["plan"]["type"] == "node" and boxes["plan"]["own"]["tokens"] == 440
+
+
+def test_token_sort_uses_own_tokens(client: TestClient) -> None:
+    b = Builder(RUN)
+    ids = nested_heavy_child(b)
+    post(client, b.spans)
+    order = [x["name"] for x in agents(client, sort="tokens")["agents"] if x["parent"] == "main"]
+    # lead's inclusive 53,800 beats solo's 20,000, but its own 1,100 doesn't.
+    assert order == ["solo", "lead"]
+    start = [x["name"] for x in agents(client)["agents"] if x["parent"] == "main"]
+    assert start == ["lead", "solo"]
+    assert by_name(agents(client))["worker"]["parent"] == ids["lead"]
 
 
 def test_dangling_self_and_cyclic_launch_ids_fall_back_to_main(client: TestClient) -> None:
@@ -321,7 +419,13 @@ def test_ten_agent_run(client: TestClient) -> None:
     # Sorting changes sibling order only.
     by_tokens = agents(client, sort="tokens")
     top_level = [b["name"] for b in by_tokens["agents"] if b["parent"] == "main"]
-    assert top_level[0] == "implementer"
+    # Own tokens: Explore (127.8k) before implementer (own 113.6k, inclusive 377.1k).
+    assert top_level[:2] == ["Explore", "implementer"]
+    impl = boxes["implementer"]
+    assert impl["tokens"] == 377_100 and impl["own"]["tokens"] == 113_600
+    assert boxes["db-migrator"]["own"]["tokens"] == 247_600 > impl["own"]["tokens"]
+    assert boxes["db-migrator"]["launched_from"]["name"] == "tool:Agent"
+    assert child["share"] is None and child["own"]["tokens_in"] == 12_000
     errors_first = agents(client, sort="errors")
     assert next(b["name"] for b in errors_first["agents"] if b["parent"] == "main") == "test-runner"
 
