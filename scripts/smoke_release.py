@@ -477,7 +477,8 @@ def check_agents(base: str, key: str, cookie: str) -> None:
         **{"agentflight.kind": "tool", "agentflight.tool.name": "Agent"},
     )
     worker = agent("worker", **{"agentflight.agent.launch_span_id": launch["span_id"]})
-    failed = agent("broken", "error")
+    failure = {"agentflight.failure.id": secrets.token_hex(8)}  # one failure, two spans
+    failed = agent("broken", "error", **failure)
     solo = agent("solo")  # more own tokens than lead, fewer than lead with its sub-agent
     missing = f"{next(ids):016x}"  # an agent node not received (yet)
     spans = [
@@ -488,7 +489,7 @@ def check_agents(base: str, key: str, cookie: str) -> None:
         worker,
         llm(worker["span_id"], 5_000, 4_000, 500),
         failed,
-        span(failed["span_id"], "tool:Bash", "error", **{"agentflight.kind": "tool"}),
+        span(failed["span_id"], "tool:Bash", "error", **{"agentflight.kind": "tool", **failure}),
         llm(missing, 700, None, None),
         solo,
         llm(solo["span_id"], 2_000, None, None),
@@ -518,13 +519,16 @@ def check_agents(base: str, key: str, cookie: str) -> None:
         f"sort=tokens uses own tokens: {order} (lead has more only with its sub-agent)",
     )
     check(
-        boxes["broken"]["status"] == "error" and boxes["broken"]["errors"] == 1,
-        "the failed agent is error with 1 failure",
+        boxes["broken"]["status"] == "error"
+        and (boxes["broken"]["errors"], boxes["broken"]["error_events"]) == (1, 2),
+        "the failed agent is error: 1 failure (shared failure id), 2 error events",
     )
     pending = boxes["pending"]
     check(
-        pending["span_id"] == missing and pending["tokens_in"] == 700,
-        "the orphan group is a running box keyed by the missing parent",
+        pending["span_id"] == missing
+        and pending["tokens_in"] == 700
+        and pending["status"] == "unknown",  # "running" while the run is open
+        "the orphan group is a box keyed by the missing parent (run ended: unknown)",
     )
     main = boxes["root"]
     run = json.loads(request(f"{base}/v1/runs/{trace}?events_limit=1", key)[2])
