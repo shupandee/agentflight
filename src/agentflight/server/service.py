@@ -28,6 +28,7 @@ from agentflight import attributes as A
 from agentflight import diff, jsonsafe, redaction
 from agentflight.server.models import Event, Run
 from agentflight.server.schemas import EventOut, RunDetail, RunSummary, SpanEventIn, SpanIn
+from agentflight.usage import count as usage_count
 
 # Stored run status from the root span's status. A root span that ended without setting a
 # status is "unknown" (not "ok"): nothing reported success.
@@ -62,6 +63,11 @@ def _as_int(value: Any) -> int | None:
         return None
 
 
+def _as_count(value: Any) -> int | None:
+    """A token sub-count: a non-negative integer (not bool, float or string), else None."""
+    return usage_count(value)
+
+
 def _as_float(value: Any) -> float | None:
     if value is None or isinstance(value, bool):
         return None
@@ -94,6 +100,10 @@ def extract_columns(kind: str, attributes: dict[str, Any]) -> dict[str, Any]:
         "tool_name": _as_str(attributes.get(A.TOOL_NAME)) if kind == A.TOOL else None,
         "tokens_in": _as_int(attributes.get(A.LLM_TOKENS_IN)) if is_llm else None,
         "tokens_out": _as_int(attributes.get(A.LLM_TOKENS_OUT)) if is_llm else None,
+        "tokens_cache_read": _as_count(attributes.get(A.LLM_CACHE_READ_TOKENS)) if is_llm else None,
+        "tokens_cache_write": (
+            _as_count(attributes.get(A.LLM_CACHE_WRITE_TOKENS)) if is_llm else None
+        ),
         "cost_usd": _as_float(attributes.get(A.LLM_COST_USD)) if is_llm else None,
         "failure_id": _as_str(attributes.get(A.FAILURE_ID)),
     }
@@ -117,6 +127,8 @@ def recompute_totals(session: Session, run_ids: list[str]) -> None:
         func.coalesce(func.sum(Event.tokens_in), 0),
         func.coalesce(func.sum(Event.tokens_out), 0),
         func.sum(Event.cost_usd),
+        func.sum(Event.tokens_cache_read),
+        func.sum(Event.tokens_cache_write),
     ).group_by(Event.run_id)
     for chunk in _chunks(run_ids):
         found = {row[0]: row[1:] for row in session.execute(totals.where(Event.run_id.in_(chunk)))}
@@ -137,6 +149,11 @@ def recompute_totals(session: Session, run_ids: list[str]) -> None:
             ) = counts
             cost = values[7] if values else None
             run.cost_usd = None if cost is None else float(cost)
+            # NULL (not 0) when no event of the run reported a cache sub-count.
+            cache_read = values[8] if values else None
+            cache_write = values[9] if values else None
+            run.tokens_cache_read = None if cache_read is None else int(cache_read)
+            run.tokens_cache_write = None if cache_write is None else int(cache_write)
 
 
 def ingest_spans(
@@ -357,6 +374,8 @@ def summarize(run: Run, abandoned_before_ns: int | None = None) -> RunSummary:
         error_events=run.error_events,
         tokens_in=run.tokens_in,
         tokens_out=run.tokens_out,
+        tokens_cache_read=run.tokens_cache_read,
+        tokens_cache_write=run.tokens_cache_write,
         cost_usd=run.cost_usd,
         dropped_spans=run.dropped_spans or 0,
         parent_run_id=run.parent_run_id,

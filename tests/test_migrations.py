@@ -419,6 +419,155 @@ def test_migrate_command_uses_the_packaged_migrations(
         assert {"runs", "events", "alembic_version"} <= set(inspect(engine).get_table_names())
         with engine.connect() as conn:
             head = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-        assert head.startswith("0005")
+        assert head.startswith("0006")
     finally:
         engine.dispose()
+
+
+CACHE_EVENTS: list[tuple[str, str, str, dict[str, object]]] = [
+    # (run, span char, kind, attributes)
+    ("a", "1", "run", {}),
+    (
+        "a",
+        "2",
+        "llm",
+        {"agentflight.llm.cache_read_tokens": 80, "agentflight.llm.cache_write_tokens": 0},
+    ),
+    ("a", "3", "llm", {"agentflight.llm.cache_read_tokens": 20}),
+    ("a", "4", "llm", {"agentflight.llm.cache_read_tokens": -1}),
+    ("a", "5", "llm", {"agentflight.llm.cache_read_tokens": 1.5}),
+    ("a", "6", "llm", {"agentflight.llm.cache_read_tokens": "12"}),
+    ("a", "7", "llm", {"agentflight.llm.cache_read_tokens": True}),
+    ("a", "8", "llm", {"agentflight.llm.cache_read_tokens": 10**19}),
+    ("a", "9", "tool", {"agentflight.llm.cache_read_tokens": 5}),
+    ("b", "c", "llm", {"agentflight.llm.tokens_in": 4}),
+    ("c", "d", "llm", {"agentflight.llm.cache_write_tokens": 7}),
+]
+CACHE_EXPECTED = {
+    "2": (80, 0),
+    "3": (20, None),
+    "4": (None, None),
+    "5": (None, None),
+    "6": (None, None),
+    "7": (None, None),
+    "8": (None, None),
+    "9": (None, None),
+    "1": (None, None),
+    "c": (None, None),
+    "d": (None, 7),
+}
+
+
+def _seed_cache_events(db_url: str) -> None:
+    engine = make_engine(db_url)
+    with engine.begin() as conn:
+        for r in "abc":
+            _insert(
+                conn,
+                "INSERT INTO runs (id, name, status, metadata) VALUES (:id, 'r', 'ok', '{}')",
+                id=r * 32,
+            )
+        for run, sid, kind, attrs in CACHE_EVENTS:
+            _insert(
+                conn,
+                EVENT_SQL,
+                sid=sid * 16,
+                rid=run * 32,
+                kind=kind,
+                status="ok",
+                start=1,
+                end=2,
+                attrs=json.dumps(attrs),
+            )
+    engine.dispose()
+
+
+def _cache_columns(
+    db_url: str,
+) -> tuple[dict[str, tuple[object, object]], dict[str, tuple[object, object]]]:
+    engine = make_engine(db_url)
+    with engine.connect() as conn:
+        events = {
+            row[0][0]: (row[1], row[2])
+            for row in conn.execute(
+                text("SELECT span_id, tokens_cache_read, tokens_cache_write FROM events")
+            )
+        }
+        runs = {
+            row[0][0]: (row[1], row[2])
+            for row in conn.execute(
+                text("SELECT id, tokens_cache_read, tokens_cache_write FROM runs")
+            )
+        }
+    engine.dispose()
+    return events, runs
+
+
+def test_0006_backfills_cache_columns_and_downgrades(db_url: str) -> None:
+    cfg = _config(db_url)
+    command.upgrade(cfg, "0005")
+    _seed_cache_events(db_url)
+    command.upgrade(cfg, "0006")
+    events, runs = _cache_columns(db_url)
+    assert events == CACHE_EXPECTED
+    # NULL (not 0) for a run where nothing reported a sub-count.
+    assert runs == {"a": (100, 0), "b": (None, None), "c": (None, 7)}
+
+    command.downgrade(cfg, "0005")
+    engine = make_engine(db_url)
+    with engine.connect() as conn:
+        for table in ("events", "runs"):
+            names = {c["name"] for c in inspect(conn).get_columns(table)}
+            assert not {"tokens_cache_read", "tokens_cache_write"} & names
+        assert conn.execute(text("SELECT count(*) FROM events")).scalar_one() == len(CACHE_EVENTS)
+    engine.dispose()
+    command.upgrade(cfg, "head")
+    assert _cache_columns(db_url)[0] == CACHE_EXPECTED
+    command.downgrade(cfg, "base")
+
+
+def _migration_0006() -> object:
+    import importlib.util
+
+    path = (
+        ROOT
+        / "src"
+        / "agentflight"
+        / "server"
+        / "migrations"
+        / "versions"
+        / "0006_cache_token_columns.py"
+    )
+    spec = importlib.util.spec_from_file_location("migration_0006", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_0006_backfill_in_small_batches_is_complete_and_rerunnable(db_url: str) -> None:
+    cfg = _config(db_url)
+    command.upgrade(cfg, "0005")
+    _seed_cache_events(db_url)
+    command.upgrade(cfg, "0006")
+    engine = make_engine(db_url)
+    with engine.begin() as conn:
+        conn.execute(text("UPDATE events SET tokens_cache_read = NULL, tokens_cache_write = NULL"))
+        conn.execute(text("UPDATE runs SET tokens_cache_read = NULL, tokens_cache_write = NULL"))
+    m = _migration_0006()
+    m.BATCH = 3  # type: ignore[attr-defined]
+    m.RUN_BATCH = 2  # type: ignore[attr-defined]
+    durations: list[float] = []
+    for _ in range(2):  # a re-run (e.g. after an interruption) changes nothing
+        with engine.connect() as conn:
+            conn = conn.execution_options(isolation_level="AUTOCOMMIT")
+            batches = m.backfill_events(conn, durations.append)  # type: ignore[attr-defined]
+            run_batches = m.backfill_runs(conn)  # type: ignore[attr-defined]
+        assert batches == 4  # 11 events, 3 per batch
+        assert run_batches == 2
+        events, runs = _cache_columns(db_url)
+        assert events == CACHE_EXPECTED
+        assert runs == {"a": (100, 0), "b": (None, None), "c": (None, 7)}
+    assert len(durations) == 8 and all(d >= 0 for d in durations)
+    engine.dispose()
+    command.downgrade(cfg, "base")

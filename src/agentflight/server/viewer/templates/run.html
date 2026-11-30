@@ -11,6 +11,10 @@
     <div><dt>LLM calls</dt><dd>{{ run.llm_calls | number }}</dd></div>
     <div><dt>Tool calls</dt><dd>{{ run.tool_calls | number }}</dd></div>
     <div><dt>Tokens in / out</dt><dd>{{ run.tokens_in | number }} / {{ run.tokens_out | number }}</dd></div>
+    {% if run.tokens_cache_read is not none or run.tokens_cache_write is not none %}
+    {% set cached = (run.tokens_cache_read or 0) + (run.tokens_cache_write or 0) %}
+    <div><dt>Input breakdown</dt><dd class="cache">new input {{ [run.tokens_in - cached, 0] | max | number }}{% if run.tokens_cache_read is not none %} · cache read {{ run.tokens_cache_read | number }}{% endif %}{% if run.tokens_cache_write is not none %} · cache write {{ run.tokens_cache_write | number }}{% endif %}{% if cached > run.tokens_in %} <span class="warn">cache counts exceed input</span>{% endif %}</dd></div>
+    {% endif %}
     <div><dt>Cost</dt><dd>{{ run.cost_usd | cost }}</dd></div>
     <div{% if run.errors %} class="bad"{% endif %}><dt>Failures</dt><dd>{{ run.errors | number }} <span class="muted">({{ run.error_events | number }} error events)</span></dd></div>
   </dl>

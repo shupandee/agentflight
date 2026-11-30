@@ -37,6 +37,9 @@ class Run(Base):
     error_events: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     tokens_in: Mapped[int] = mapped_column(BigInteger, default=0, server_default="0")
     tokens_out: Mapped[int] = mapped_column(BigInteger, default=0, server_default="0")
+    # Sums of the events' cache sub-counts of tokens_in; NULL when no event reported one.
+    tokens_cache_read: Mapped[int | None] = mapped_column(BigInteger)
+    tokens_cache_write: Mapped[int | None] = mapped_column(BigInteger)
     cost_usd: Mapped[float | None] = mapped_column(Float)
     # Spans the SDK dropped from a full export queue before the run ended, as reported on
     # the run span (agentflight.run.dropped_spans). 0 when none were reported.
@@ -75,6 +78,10 @@ class Event(Base):
     tool_name: Mapped[str | None] = mapped_column(String(255))
     tokens_in: Mapped[int | None] = mapped_column(BigInteger)
     tokens_out: Mapped[int | None] = mapped_column(BigInteger)
+    # Cache sub-counts of tokens_in (agentflight.llm.cache_read_tokens / _write_tokens);
+    # NULL when not reported or not a non-negative integer.
+    tokens_cache_read: Mapped[int | None] = mapped_column(BigInteger)
+    tokens_cache_write: Mapped[int | None] = mapped_column(BigInteger)
     cost_usd: Mapped[float | None] = mapped_column(Float)
     failure_id: Mapped[str | None] = mapped_column(String(255))
 
