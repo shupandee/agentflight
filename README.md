@@ -70,8 +70,10 @@ From a checkout, `pip install -e ".[server]"` (or `.[dev]`) installs the same pa
 ## Quickstart
 
 ```bash
-# 0. A key for the server and the SDK (never commit it)
-export AGENTFLIGHT_API_KEY=$(openssl rand -hex 32)
+# 0. A key for the server and the SDK (never commit it): the server reads
+#    AGENTFLIGHT_ADMIN_API_KEY, the SDK, the CLI and curl send AGENTFLIGHT_API_KEY
+export AGENTFLIGHT_ADMIN_API_KEY=$(openssl rand -hex 32)
+export AGENTFLIGHT_API_KEY=$AGENTFLIGHT_ADMIN_API_KEY   # or a scoped key, see Authentication
 
 # 1. Server + Postgres + retention job (applies Alembic migrations on start)
 docker compose up --build
@@ -80,7 +82,8 @@ docker compose up --build
 # `pip install "agentflight-sdk[server]"`):
 pip install -e ".[server]"
 agentflight-server migrate      # uses AGENTFLIGHT_DATABASE_URL, default sqlite:///./agentflight.db
-agentflight-server serve        # http://127.0.0.1:8000
+agentflight-server serve        # http://127.0.0.1:8000 (to keep it running after the
+                                # shell closes, see "Running at login" below)
 
 # 2. Record the toy agent (the SDK reads AGENTFLIGHT_API_KEY)
 pip install -e .                # elsewhere: pip install agentflight-sdk
@@ -194,6 +197,47 @@ agentflight.flush()  # before exit, so batched spans are sent
 - `@agentflight.tool` works on sync and async functions; `@agentflight.tool(name="...")`
   overrides the name.
 - If the server is unreachable, export fails with a logged warning; your agent keeps running.
+
+### Sub-agent runs
+
+A run started inside another run is a **sub-agent run** of it: it is still its own run
+(its own trace), and it records the run that started it (`parent_run_id`) and the span
+that was open when it did (`parent_span_id`). The viewer links the two, and
+`GET /v1/runs?parent_run_id=...` lists a run's sub-agent runs. A run is never its own
+parent. Where the parent comes from, first match wins:
+
+1. **`agentflight.run(..., parent_run_id=..., parent_span_id=...)`**: a run id (or the
+   parent's `RunHandle`), for a run started where the context doesn't reach (another
+   thread, another process that was handed the id). An id that isn't 32 lowercase hex
+   characters is ignored with a warning, and the run is recorded with no parent.
+2. **The run being recorded in this context**, if any (a run started inside another in
+   the same process).
+3. **`AGENTFLIGHT_PARENT_RUN`**, for agent frameworks and hooks that spawn a process
+   without passing an id through: the launcher sets it to its own run id in the child's
+   environment, and a top-level run started in that process links to it.
+
+```bash
+# in the launcher, while its run is open: export AGENTFLIGHT_PARENT_RUN=<its run_id>
+AGENTFLIGHT_PARENT_RUN=$RUN_ID python sub_agent.py
+```
+
+- The value must be exactly 32 lowercase hex characters (`\A[0-9a-f]{32}\Z`, so no
+  surrounding whitespace or trailing newline). Anything else is ignored with one warning
+  per run (the value isn't logged) and the run is recorded with no parent; it never
+  raises. An empty value means unset, silently.
+- It is read when each run starts, and only for a run with no `parent_run_id` argument
+  and no enclosing run in the process (a nested run still links to the run around it).
+  If it names the new run itself, the link is dropped with a warning.
+- The link is stored as **`parent_source: "explicit"`**, the same as `parent_run_id=`
+  (`inferred` is only for parents the server reads from OTLP span links). There is no
+  `parent_span_id`: the launcher's span isn't known.
+- **Every descendant process inherits the variable**, not just the direct child. A
+  grandchild started by the child links to the same parent (the launcher's run), not to
+  the child, unless whoever starts it overrides the variable (the child sets it to its
+  own run id for its children) or clears it (`AGENTFLIGHT_PARENT_RUN=` or removing it from
+  the environment it passes on).
+- The SDK only reads it; raw HTTP clients that post to `/v1/spans` themselves set
+  `agentflight.run.parent_run_id` on their run span instead.
 
 ## Integrations
 
@@ -713,6 +757,12 @@ Limitations (known, not yet handled):
   dropped, and if the server is unreachable the run is missing from the recording. With
   the on-disk spool (below), failures that may clear up are retried on later exports;
   without it there's no retry.
+- **Raw HTTP clients have no spool.** The spool and retries are part of the Python SDK. A
+  client that posts JSON to `POST /v1/spans` (or OTLP to `/v1/traces`) itself, such as a
+  shell or editor hook, loses whatever it sends while the server is down unless it keeps
+  and resends it. If you need that, record through the Python SDK with `spool_dir` set
+  (even a hook can call a short Python script), or an OpenTelemetry Collector with a
+  persistent queue in front of `/v1/traces`.
 - **The batch queue is bounded.** It holds 2048 finished spans by default; set it with
   `configure(max_queue_size=...)` or `AGENTFLIGHT_MAX_QUEUE_SIZE` (OpenTelemetry's
   `OTEL_BSP_MAX_QUEUE_SIZE` also works). When the queue is full, spans are dropped rather
@@ -966,25 +1016,76 @@ AGENTFLIGHT_REDACTION_FILE=/etc/agentflight/redaction.toml agentflight-server se
 - `422` responses never echo the submitted values, and database errors are logged without
   their SQL parameters, whether or not a policy is set.
 
+## Running at login
+
+`agentflight-server serve` started from a terminal stops when that terminal (its process
+group) closes. To keep a personal server running, start it from the OS service manager
+at login. [docs/run-at-login.md](docs/run-at-login.md) has copy-paste recipes for
+**Windows Task Scheduler**, a **Linux `systemd --user` unit** and a **macOS `launchd`
+agent**. Each sets `AGENTFLIGHT_ADMIN_API_KEY` in the service's own environment (so a
+client key in your user environment can't collide with it, see
+[Client and server on one machine](#client-and-server-on-one-machine)), runs `migrate`
+before `serve`, restarts it if it crashes and writes a log file.
+
 ## Authentication
 
 The server **requires an API key by default** and refuses to start without one.
 
 | Setting | Meaning |
 | --- | --- |
-| `AGENTFLIGHT_API_KEY` | A key with every permission. Clients send `Authorization: Bearer <key>` (or `X-AgentFlight-Key`). |
+| `AGENTFLIGHT_ADMIN_API_KEY` | The server's key with every permission (0.4.1+). Clients send `Authorization: Bearer <key>` (or `X-AgentFlight-Key`). |
+| `AGENTFLIGHT_API_KEY` | **Server:** the all-permission key if `AGENTFLIGHT_ADMIN_API_KEY` isn't set (deprecated there; a warning is logged at startup), ignored if it is. **Clients** (SDK, `agentflight diff`): the key they send. |
 | `AGENTFLIGHT_API_KEYS` | Scoped keys: comma-separated `<key>:<permission>[+<permission>...]`, e.g. `k1:ingest,k2:read,k3:read+delete`. Permissions: `ingest`, `read`, `delete`, `import`. |
 | `AGENTFLIGHT_AUTH_DISABLED=true` | Explicit opt-out for local development only. A warning is logged at startup. |
 
-The server starts if at least one of `AGENTFLIGHT_API_KEY` and `AGENTFLIGHT_API_KEYS` is
-set. Give recorders an `ingest`-only key, so a leaked agent key can't read or delete
-history, and give people and dashboards a `read` key.
+The server starts if an all-permission key or `AGENTFLIGHT_API_KEYS` is set. Give
+recorders an `ingest`-only key, so a leaked agent key can't read or delete history, and
+give people and dashboards a `read` key.
+
+**Which variable the server uses for its all-permission key:**
+
+| `AGENTFLIGHT_ADMIN_API_KEY` | `AGENTFLIGHT_API_KEY` | All-permission key | At startup |
+| --- | --- | --- | --- |
+| set | set or not | `AGENTFLIGHT_ADMIN_API_KEY` | If `AGENTFLIGHT_API_KEY` is set: one `INFO` line saying it is ignored. It gets **no** permissions (only what `AGENTFLIGHT_API_KEYS` gives it, if listed there), and it isn't validated or checked against `AGENTFLIGHT_API_KEYS`. |
+| not set | set | `AGENTFLIGHT_API_KEY` | A deprecation warning pointing to `AGENTFLIGHT_ADMIN_API_KEY`. Otherwise exactly as in 0.4.0. |
+| not set | not set | none (`AGENTFLIGHT_API_KEYS` only) | |
+
+Both being set is never an error. Moving a key from `AGENTFLIGHT_API_KEY` to
+`AGENTFLIGHT_ADMIN_API_KEY` with the same value keeps everyone signed in to the viewer
+(sessions are signed from the key values, not the variable names). The all-permission key
+listed again in `AGENTFLIGHT_API_KEYS` stops the server at startup; the error names the
+variable it came from and, for `AGENTFLIGHT_API_KEY`, explains the overlap below.
+
+#### Client and server on one machine
+
+`AGENTFLIGHT_API_KEY` is also the variable the SDK and `agentflight diff` read, so on a
+laptop running both, the server inherits the recorder's key. Before 0.4.1 the server took
+it as its all-permission key: an ingest key listed in `AGENTFLIGHT_API_KEYS` stopped it
+with "AGENTFLIGHT_API_KEYS repeats AGENTFLIGHT_API_KEY", and an ingest key *not* listed
+there silently gained every permission. Give the server its own key:
+
+```bash
+# shell profile / user environment: what clients send (ingest-only)
+export AGENTFLIGHT_API_KEY=<ingest key>
+
+# the server's environment (a service file, see "Running at login")
+AGENTFLIGHT_ADMIN_API_KEY=<admin key>                     # every permission
+AGENTFLIGHT_API_KEYS=<ingest key>:ingest,<read key>:read  # the recorder's key, scoped
+```
+
+The server ignores the inherited `AGENTFLIGHT_API_KEY`, so the recorder's key has exactly
+the permissions `AGENTFLIGHT_API_KEYS` gives it. Sign in to the viewer with the read key
+(or the admin key). On Windows, `setx AGENTFLIGHT_API_KEY <ingest key>` sets the user
+variable; a task started from Task Scheduler at login usually sees it too, which is fine
+once `AGENTFLIGHT_ADMIN_API_KEY` is set.
 
 - Every configured key must be at least 32 characters (`openssl rand -hex 32` gives 64);
   a shorter one stops the server at startup, and the error names the setting, not the
   key. That is what makes guessing impractical: **the sign-in page and the API have no
   rate limit on failed keys yet** (deferred; put a rate-limiting proxy in front if you
   need one now).
+- `AGENTFLIGHT_ADMIN_API_KEY` is checked the same way as the old name (at least 32
+  characters, never echoed).
 - Keys are compared in constant time (`hmac.compare_digest`). Wrong or missing keys get
   `401`, and the response never echoes the key.
 - Endpoints require an `ingest`, `read`, `delete` or `import` permission (`import` only
@@ -994,7 +1095,8 @@ history, and give people and dashboards a `read` key.
 - `Authorization` and `X-AgentFlight-Key` are never logged. `redact_headers()` is the
   helper for anything that logs headers, and a log filter on the server's loggers scrubs the
   configured keys from any message as a backstop.
-- **SDK:** `configure(api_key=...)`, or the `AGENTFLIGHT_API_KEY` environment variable.
+- **SDK:** `configure(api_key=...)`, or the `AGENTFLIGHT_API_KEY` environment variable
+  (unchanged; the SDK never reads `AGENTFLIGHT_ADMIN_API_KEY`).
   If the server rejects the key, the SDK logs one warning (without the key) and drops the
   spans. The agent keeps running.
 - `/health` and `/ready` are unauthenticated so orchestrators can probe them.
@@ -1359,6 +1461,14 @@ should ignore fields they don't know); a breaking change would mean `/v2`, serve
 
 Interactive docs at `/docs` when the server is running.
 
+**Clients without the SDK:** a hook or script that posts JSON to `/v1/spans` directly is
+fine, but it has **no local spool**: events it sends while the server is down (connection
+refused, timeouts, `503`) are lost unless it keeps and resends them itself. Resending is
+safe: spans are upserted by span id. Use the Python SDK with
+`spool_dir` (`AGENTFLIGHT_SPOOL_DIR`) when you need events kept on disk until the server
+is back. Don't resend a `422` (the request itself is malformed) or a `413` as is; a span
+counted in `rejected` in a `202` was refused for good.
+
 ## Development
 
 ```bash
@@ -1430,6 +1540,9 @@ docker compose down --volumes
 - **0.4.0** (released): run diff (the Python API, the HTTP endpoint, the viewer page and
   the `agentflight diff` command), export and import (`agentflight-server export|import`,
   the HTTP endpoints) with a stable bundle format (`schema_version: 1`); Apache-2.0.
+- **0.4.1:** `AGENTFLIGHT_ADMIN_API_KEY` for the server (client and server on one
+  machine), `AGENTFLIGHT_PARENT_RUN`, run-at-login recipes. Deferred to 0.5.0: separate
+  cached-read and cache-write token counts, so `tokens_in` isn't read as new input or cost.
 - **Next:** shape-validate `agentflight.replay.*`
   attributes at ingest (ids and bounded values only), so they can't carry free text past
   redaction. Deferred: a client-side `agentflight export|import --endpoint`, a demo,
