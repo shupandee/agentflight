@@ -14,7 +14,9 @@ the ``server`` extra into a fresh virtualenv outside the source tree, and runs t
 end-to-end test and ``scripts/smoke_installed.py`` there. With ``--pypi`` it does the same
 from ``pip install --no-cache-dir agentflight-sdk[server]==VERSION``.
 
-The end-to-end test: version and metadata, ``migrate`` and ``serve``, two recorded runs, a
+The end-to-end test: version and metadata, ``migrate`` and ``serve`` (from 0.4.1 with the
+server's key in ``AGENTFLIGHT_ADMIN_API_KEY`` and a client's ingest key in the inherited
+``AGENTFLIGHT_API_KEY``, which must stay ingest-only), two recorded runs, a
 mixed batch (``202``: good spans stored, the bad one rejected), diff (API, and the CLI's
 exit codes 1 and 0), export (API and CLI), CLI import into a fresh database with the same
 ``content_sha256`` values, an HTTP dry-run import (``unchanged``), and the viewer's
@@ -50,6 +52,7 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 DIST = "agentflight-sdk"
+JSON = "application/json"
 SECURITY_HEADERS = (
     "content-security-policy",
     "x-content-type-options",
@@ -206,11 +209,22 @@ def installed(expect_version: str | None) -> None:
     server, cli = str(bindir / "agentflight-server"), str(bindir / "agentflight")
     work = Path(tempfile.mkdtemp(prefix="agentflight-e2e-"))
     key = secrets.token_hex(32)
-    env = dict(
-        os.environ,
-        AGENTFLIGHT_DATABASE_URL=f"sqlite:///{work / 'smoke.db'}",
-        AGENTFLIGHT_API_KEY=key,
-    )
+    env = dict(os.environ, AGENTFLIGHT_DATABASE_URL=f"sqlite:///{work / 'smoke.db'}")
+    # 0.4.1+: client and server on one machine. The server's all-permission key is
+    # AGENTFLIGHT_ADMIN_API_KEY; the inherited AGENTFLIGHT_API_KEY is a client's ingest key,
+    # also listed (scoped) in AGENTFLIGHT_API_KEYS, which the server must ignore.
+    single_machine = _version(version) >= (0, 4, 1)
+    client_key = secrets.token_hex(32)
+    if single_machine:
+        env.update(
+            AGENTFLIGHT_ADMIN_API_KEY=key,
+            AGENTFLIGHT_API_KEY=client_key,
+            AGENTFLIGHT_API_KEYS=f"{client_key}:ingest",
+        )
+    else:
+        env.update(AGENTFLIGHT_API_KEY=key)
+        env.pop("AGENTFLIGHT_ADMIN_API_KEY", None)
+        env.pop("AGENTFLIGHT_API_KEYS", None)
     subprocess.run([server, "migrate"], cwd=work, env=env, check=True, capture_output=True)
     check(True, "agentflight-server migrate")
     with socket.socket() as s:
@@ -234,6 +248,21 @@ def installed(expect_version: str | None) -> None:
             time.sleep(0.2)
         health = json.loads(request(f"{base}/health")[2])
         check(health["version"] == version, f"/health version {health['version']}")
+        if single_machine:
+            one = {
+                "trace_id": secrets.token_hex(16),
+                "span_id": secrets.token_hex(8),
+                "name": "run:client",
+                "start_time_ns": 1,
+                "end_time_ns": 2,
+                "attributes": {"agentflight.kind": "run"},
+            }
+            status = request(
+                f"{base}/v1/spans", client_key, json.dumps({"spans": [one]}).encode(), JSON
+            )[0]
+            check(status == 202, f"the client's ingest key ingests ({status})")
+            status = request(f"{base}/v1/runs", client_key)[0]
+            check(status == 403, f"the client's ingest key can't read ({status})")
 
         agentflight.configure(base, api_key=key)
 
@@ -317,7 +346,8 @@ def installed(expect_version: str | None) -> None:
         )
         check(gzip.decompress(exported.read_bytes())[:1] == b"{", "agentflight-server export (gz)")
         hashes = _hashes(exported)
-        check(len(hashes) == 3, f"the export holds {len(hashes)} runs")
+        runs = 4 if single_machine else 3  # plus the client key's run
+        check(len(hashes) == runs, f"the export holds {len(hashes)} runs")
 
         copy_env = dict(env, AGENTFLIGHT_DATABASE_URL=f"sqlite:///{work / 'copy.db'}")
         subprocess.run([server, "migrate"], cwd=work, env=copy_env, check=True, capture_output=True)
@@ -367,8 +397,21 @@ def installed(expect_version: str | None) -> None:
         line for line in (work / "server.log").read_text().splitlines() if "Traceback" in line
     ]
     check(not tracebacks, "no tracebacks in the server log")
+    if single_machine:
+        text = (work / "server.log").read_text()
+        check(
+            "AGENTFLIGHT_API_KEY is ignored by the server because AGENTFLIGHT_ADMIN_API_KEY is set"
+            in text
+            and "deprecated" not in text,
+            "the server logged that it ignores AGENTFLIGHT_API_KEY",
+        )
+        check(key not in text and client_key not in text, "no key in the server log")
     shutil.rmtree(work, ignore_errors=True)
     print("end-to-end smoke test passed", flush=True)
+
+
+def _version(text: str) -> tuple[int, ...]:
+    return tuple(int(part) for part in re.findall(r"\d+", text)[:3])
 
 
 def main() -> int:

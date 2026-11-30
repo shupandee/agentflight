@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -15,6 +16,13 @@ class Permission(StrEnum):
 
 
 ALL_PERMISSIONS = frozenset(Permission)
+
+# The server's all-permission key. AGENTFLIGHT_API_KEY was the only name up to 0.4.0, but it
+# is also the key SDK clients send, so a client and server on one machine collided; when
+# AGENTFLIGHT_ADMIN_API_KEY is set, the server ignores AGENTFLIGHT_API_KEY.
+ADMIN_API_KEY_ENV = "AGENTFLIGHT_ADMIN_API_KEY"
+LEGACY_API_KEY_ENV = "AGENTFLIGHT_API_KEY"
+SCOPED_API_KEYS_ENV = "AGENTFLIGHT_API_KEYS"
 
 ScopedKeys = tuple[tuple[str, frozenset[Permission]], ...]
 
@@ -106,6 +114,12 @@ class Settings:
     # permissions (e.g. ingest-only for recorders, read-only for the viewer).
     api_key: str | None = field(default=None, repr=False)
     scoped_keys: ScopedKeys = field(default=(), repr=False)
+    # The environment variable ``api_key`` came from (``from_env``): ADMIN_API_KEY_ENV, or
+    # LEGACY_API_KEY_ENV (deprecated on the server). None: set in code.
+    api_key_env: str | None = None
+    # AGENTFLIGHT_API_KEY's value when AGENTFLIGHT_ADMIN_API_KEY is set: it grants nothing
+    # and isn't checked against AGENTFLIGHT_API_KEYS. Kept only to scrub it from logs.
+    ignored_api_key: str | None = field(default=None, repr=False)
     auth_disabled: bool = False
     retention_enabled: bool = True
     retention_days: float = 30
@@ -154,10 +168,41 @@ class Settings:
             keys[self.api_key] = ALL_PERMISSIONS
         return keys
 
+    @property
+    def api_key_name(self) -> str:
+        """The setting the all-permission key is named by in messages."""
+        return self.api_key_env or LEGACY_API_KEY_ENV
+
+    def startup_notices(self) -> list[tuple[int, str]]:
+        """``(log level, message)`` pairs about how the all-permission key was configured."""
+        notices: list[tuple[int, str]] = []
+        if self.ignored_api_key is not None:
+            notices.append(
+                (
+                    logging.INFO,
+                    f"{LEGACY_API_KEY_ENV} is ignored by the server because "
+                    f"{ADMIN_API_KEY_ENV} is set (it grants no permissions here; list it in "
+                    f"{SCOPED_API_KEYS_ENV} if the server should accept it)",
+                )
+            )
+        elif self.api_key and self.api_key_env == LEGACY_API_KEY_ENV:
+            notices.append(
+                (
+                    logging.WARNING,
+                    f"{LEGACY_API_KEY_ENV} as the server's all-permission key is deprecated; "
+                    f"set {ADMIN_API_KEY_ENV} instead (same value; viewer sessions stay "
+                    f"valid). {LEGACY_API_KEY_ENV} is the key SDK clients send, so on a "
+                    "machine running both, the server would otherwise take the client's key "
+                    "as its all-permission key",
+                )
+            )
+        return notices
+
     def validate(self) -> None:
         if not self.auth_disabled and not self.api_key and not self.scoped_keys:
             raise RuntimeError(
-                "AgentFlight server needs AGENTFLIGHT_API_KEY (or AGENTFLIGHT_API_KEYS). For "
+                f"AgentFlight server needs {ADMIN_API_KEY_ENV} (or {SCOPED_API_KEYS_ENV}; "
+                f"{LEGACY_API_KEY_ENV} still works but is deprecated on the server). For "
                 "local development only, set AGENTFLIGHT_AUTH_DISABLED=true to run without "
                 "authentication."
             )
@@ -165,7 +210,7 @@ class Settings:
         # Never include the key in the message.
         if self.api_key is not None and len(self.api_key) < MIN_KEY_CHARS:
             raise RuntimeError(
-                f"AGENTFLIGHT_API_KEY is shorter than {MIN_KEY_CHARS} characters; "
+                f"{self.api_key_name} is shorter than {MIN_KEY_CHARS} characters; "
                 "generate one with: openssl rand -hex 32"
             )
         for n, (key, _) in enumerate(self.scoped_keys, start=1):
@@ -175,7 +220,19 @@ class Settings:
                     "characters; generate one with: openssl rand -hex 32"
                 )
         if self.api_key and any(k == self.api_key for k, _ in self.scoped_keys):
-            raise RuntimeError("AGENTFLIGHT_API_KEYS repeats AGENTFLIGHT_API_KEY")
+            if self.api_key_name == LEGACY_API_KEY_ENV:
+                raise RuntimeError(
+                    f"{SCOPED_API_KEYS_ENV} repeats {LEGACY_API_KEY_ENV}. "
+                    f"{LEGACY_API_KEY_ENV} is also the key SDK clients send, so a client and "
+                    "the server on one machine share it: the server read the client's key "
+                    f"as its all-permission key. Set {ADMIN_API_KEY_ENV} to the server's own "
+                    f"all-permission key; then the server ignores {LEGACY_API_KEY_ENV}, and "
+                    f"the client's key gets only the permissions {SCOPED_API_KEYS_ENV} lists"
+                )
+            raise RuntimeError(
+                f"{SCOPED_API_KEYS_ENV} repeats {ADMIN_API_KEY_ENV}: the all-permission key "
+                f"can't also be a scoped key; use a different key in {SCOPED_API_KEYS_ENV}"
+            )
         if any(not perms for _, perms in self.scoped_keys):
             raise RuntimeError("every AGENTFLIGHT_API_KEYS entry needs a permission")
         if self.retention_days <= 0 or self.cleanup_interval_hours <= 0:
@@ -214,9 +271,24 @@ class Settings:
 
     @classmethod
     def from_env(cls) -> Settings:
+        admin_key = os.environ.get(ADMIN_API_KEY_ENV) or None
+        legacy_key = os.environ.get(LEGACY_API_KEY_ENV) or None
+        api_key: str | None
+        api_key_env: str | None
+        ignored: str | None
+        if admin_key is not None:
+            # AGENTFLIGHT_ADMIN_API_KEY wins; AGENTFLIGHT_API_KEY (likely a client's key on
+            # the same machine) is ignored entirely, never an error.
+            api_key, api_key_env, ignored = admin_key, ADMIN_API_KEY_ENV, legacy_key
+        else:
+            api_key = legacy_key
+            api_key_env = LEGACY_API_KEY_ENV if legacy_key else None
+            ignored = None
         return cls(
-            api_key=os.environ.get("AGENTFLIGHT_API_KEY") or None,
-            scoped_keys=parse_api_keys(os.environ.get("AGENTFLIGHT_API_KEYS")),
+            api_key=api_key,
+            api_key_env=api_key_env,
+            ignored_api_key=ignored,
+            scoped_keys=parse_api_keys(os.environ.get(SCOPED_API_KEYS_ENV)),
             auth_disabled=_bool("AGENTFLIGHT_AUTH_DISABLED", False),
             retention_enabled=_bool("AGENTFLIGHT_RETENTION_ENABLED", True),
             retention_days=float(os.environ.get("AGENTFLIGHT_RETENTION_DAYS", "30")),
