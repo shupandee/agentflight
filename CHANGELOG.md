@@ -4,6 +4,88 @@ All notable changes to AgentFlight. The HTTP API is versioned by its `/v1` prefi
 "HTTP API versioning" under 0.1.0); every change that can break a client is listed under
 **Behaviour changes**.
 
+## 0.4.1 (2026-11-30)
+
+A patch release from dogfooding 0.4.0 with a client and the server on one Windows laptop.
+No database migration (still revision `0005`), no change to the bundle format
+(`schema_version: 1`) or to the `/v1` API.
+
+**Nothing changes for existing setups that only use `AGENTFLIGHT_API_KEY`, apart from a
+deprecation warning at server startup.** The key keeps every permission, viewer sessions
+stay valid, and the SDK and `agentflight diff` keep reading `AGENTFLIGHT_API_KEY` as
+before. (With `docker compose`, the host's `AGENTFLIGHT_API_KEY` is now handed to the
+container as `AGENTFLIGHT_ADMIN_API_KEY`, so there isn't even the warning.)
+
+### Added
+
+- **`AGENTFLIGHT_ADMIN_API_KEY`: the server's all-permission key.** `AGENTFLIGHT_API_KEY`
+  is also what SDK clients send, so a server on the same machine inherited the
+  recorder's key as its all-permission key: an ingest key also listed in
+  `AGENTFLIGHT_API_KEYS` stopped the server ("AGENTFLIGHT_API_KEYS repeats
+  AGENTFLIGHT_API_KEY"), and one not listed there silently got every permission. Now:
+  - `AGENTFLIGHT_ADMIN_API_KEY` set: it is the all-permission key and the server **ignores
+    `AGENTFLIGHT_API_KEY` completely**: no permissions (unless `AGENTFLIGHT_API_KEYS`
+    lists it, then exactly those), no length check, not part of the duplicate-key check.
+    One `INFO` line at startup: "AGENTFLIGHT_API_KEY is ignored by the server because
+    AGENTFLIGHT_ADMIN_API_KEY is set (...)". Both being set is never an error.
+  - Only `AGENTFLIGHT_API_KEY` set: still the all-permission key, with a deprecation
+    `WARNING` at startup pointing to `AGENTFLIGHT_ADMIN_API_KEY`.
+  - Moving the same key value from `AGENTFLIGHT_API_KEY` to `AGENTFLIGHT_ADMIN_API_KEY`
+    keeps viewer sessions valid: the default session secret is derived from the key
+    values, not the variable names (tested).
+  - The ignored key is still scrubbed from the server's logs.
+  - README: the precedence table and "Client and server on one machine".
+- **`AGENTFLIGHT_PARENT_RUN` (SDK):** a run started with no `parent_run_id` argument and
+  outside any other run in the process links to the run id in this environment variable,
+  for agent frameworks and hooks that spawn processes without passing an id. The link is
+  stored with `parent_source: "explicit"` (as with `parent_run_id=`) and no
+  `parent_span_id`. The value must match `\A[0-9a-f]{32}\Z` (an invalid one is ignored
+  with a warning that doesn't echo it; an empty one means unset), an explicit
+  `parent_run_id` and an enclosing run both win over it, and a run is never linked to
+  itself (for the argument too: the link is dropped with a warning). The variable is
+  inherited by every descendant process, so grandchildren link to the same parent unless
+  the launcher in between overrides or clears it (README, "Sub-agent runs").
+- **Run at login:** `docs/run-at-login.md` has recipes for Windows Task Scheduler (no
+  72-hour limit), a Linux `systemd --user` unit and a macOS `launchd` agent, so the server
+  doesn't stop with the terminal that started it.
+- **Release dry run:** `release.yml` can be started by hand (`workflow_dispatch`, with an
+  optional expected `version`). It runs CI, the build, `scripts/smoke_release.py` and the
+  artifact hand-off, verifies the downloaded files' SHA-256 sums like the publish job, and
+  stops before the PyPI upload. The publish job runs only for a pushed `v*` tag, so a dry
+  run needs no `pypi` approval and never uploads.
+
+### Changed
+
+- The startup error for an all-permission key repeated in `AGENTFLIGHT_API_KEYS` names the
+  variable it came from. For `AGENTFLIGHT_API_KEY` it explains the client/server overlap
+  and says to set `AGENTFLIGHT_ADMIN_API_KEY`; the missing-key error names
+  `AGENTFLIGHT_ADMIN_API_KEY` first.
+- The SDK sets a run's parent attributes (`agentflight.run.parent_run_id`,
+  `parent_span_id`) right after the run span starts instead of in its start attributes,
+  so it can check them against the run's own id. The exported span is the same.
+- `docker-compose.yml` passes the server `AGENTFLIGHT_ADMIN_API_KEY` (from the host's
+  `AGENTFLIGHT_ADMIN_API_KEY`, or else its `AGENTFLIGHT_API_KEY`).
+- `scripts/smoke_release.py` runs the server (0.4.1 and later) with the single-machine
+  setup: the admin key in `AGENTFLIGHT_ADMIN_API_KEY` and a client's ingest key in the
+  inherited `AGENTFLIGHT_API_KEY`, also listed in `AGENTFLIGHT_API_KEYS`; it checks that
+  key stays ingest-only and that the server logged it was ignored.
+- CI and release actions moved to their Node.js 24 majors: `actions/checkout@v7`,
+  `actions/setup-python@v7`, `actions/upload-artifact@v7` and `actions/download-artifact@v8`
+  (the upload/download pair released together, changed together).
+
+### Documentation
+
+- **Raw HTTP clients have no spool:** a hook posting to `/v1/spans` without the SDK loses
+  what it sends while the server is down; README (HTTP API, Failure isolation) says so and
+  points to the SDK's `spool_dir` (resending is safe; spans are upserted by span id).
+- README: a "Sub-agent runs" section (the viewer and OTLP sections already linked to it).
+
+### Deferred to 0.5.0
+
+- Separate cached-read and cache-write token counts, so `tokens_in` isn't read as new
+  input or cost. It needs a migration and a bundle `schema_version`, so it isn't in a patch
+  release; until then a recorder can put them in span attributes of its own.
+
 ## 0.4.0 (2026-11-29)
 
 **License: AgentFlight 0.4.0 is the first release published under the Apache License,
