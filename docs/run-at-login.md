@@ -42,7 +42,11 @@ agent (see [Retention and deletion](../README.md#retention-and-deletion)).
 
 ## Windows: Task Scheduler
 
-> Not runtime-tested: reviewed, not yet run on Windows.
+> Not runtime-tested: reviewed, not yet run on Windows as written.
+>
+> - If `-User $env:USERNAME` is rejected, use `"$env:USERDOMAIN\$env:USERNAME"`.
+> - In Windows PowerShell 5.1, redirecting the server's stderr with `*>>` wraps normal
+>   start-up lines as `NativeCommandError` records in `server.log`; they are not failures.
 
 1. Save this as `%USERPROFILE%\agentflight\run-server.ps1` (fill in the keys):
 
