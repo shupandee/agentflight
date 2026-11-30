@@ -132,11 +132,14 @@ def create_app(engine: Engine | None = None, settings: Settings | None = None) -
         logging.getLogger("agentflight").warning(
             "AgentFlight auth is DISABLED (AGENTFLIGHT_AUTH_DISABLED); local development only"
         )
-    _LOG_FILTER.secrets.extend(k for k in settings.api_keys if k not in _LOG_FILTER.secrets)
+    scrub = [*settings.api_keys, *filter(None, [settings.ignored_api_key])]
+    _LOG_FILTER.secrets.extend(k for k in scrub if k not in _LOG_FILTER.secrets)
     for name in LOGGERS:
         logger = logging.getLogger(name)
         if _LOG_FILTER not in logger.filters:
             logger.addFilter(_LOG_FILTER)
+    for level, message in settings.startup_notices():
+        logging.getLogger("agentflight").log(level, message)
 
     policy: Policy | None = None
     export_policy: export.ExportPolicy | None = None
