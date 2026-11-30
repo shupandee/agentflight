@@ -635,6 +635,24 @@ class RunHandle:
 
 _RUN_ID = re.compile(r"^[0-9a-f]{32}$")
 _SPAN_ID = re.compile(r"^[0-9a-f]{16}$")
+# A run started with no parent_run_id and outside any other run in this process links to
+# the run named here (e.g. set by the launcher that spawned this process). Every
+# descendant process inherits it, so a launcher must override or clear it for children.
+PARENT_RUN_ENV = "AGENTFLIGHT_PARENT_RUN"
+_ENV_RUN_ID = re.compile(r"\A[0-9a-f]{32}\Z")
+
+
+def _env_parent() -> dict[str, str]:
+    """The parent named by ``AGENTFLIGHT_PARENT_RUN``, if set and well formed."""
+    raw = os.environ.get(PARENT_RUN_ENV)
+    if raw is None or raw == "":
+        return {}
+    if not _ENV_RUN_ID.fullmatch(raw):
+        logger.warning(
+            "agentflight: %s is not a 32-char lowercase hex run id (ignored)", PARENT_RUN_ENV
+        )
+        return {}
+    return {A.RUN_PARENT_RUN_ID: raw}
 
 
 def _parent_link(
@@ -644,14 +662,14 @@ def _parent_link(
 
     An explicit ``parent_run_id`` wins. Otherwise the run being recorded in this context,
     if any, is the parent and the span open right now is where the child was started.
-    Never raises: an id that isn't hex is ignored with a warning, and the run is recorded
-    without a parent.
+    Otherwise ``AGENTFLIGHT_PARENT_RUN``, if set. Never raises: an id that isn't hex is
+    ignored with a warning, and the run is recorded without a parent.
     """
     try:
         if parent_run_id is None:
             current = _current_run.get()
             if current is None:
-                return {}
+                return _env_parent()
             out = {A.RUN_PARENT_RUN_ID: current.run_id}
             context = trace.get_current_span().get_span_context()
             if context.is_valid and context.trace_id == current.span.get_span_context().trace_id:
@@ -693,6 +711,9 @@ def run(
     span that was open when it started. To link a run started elsewhere (another thread
     without the context, another process), pass the parent's ``parent_run_id`` (a run id
     or its ``RunHandle``) and optionally the ``parent_span_id`` it was started from.
+    Without either, a run started in a process whose ``AGENTFLIGHT_PARENT_RUN``
+    environment variable holds a run id is linked to that run. A run is never linked to
+    itself.
     """
     parent = _parent_link(parent_run_id, parent_span_id)
 
@@ -701,7 +722,6 @@ def run(
             A.KIND: A.RUN,
             A.RUN_NAME: name,
             A.RUN_METADATA: _Payload(metadata or {}),
-            **parent,
         }
         session = _replay_session.get()
         if session is not None:
@@ -709,6 +729,8 @@ def run(
         return out
 
     with _span(f"run:{name}", attrs, new_trace=True) as span:
+        # Set once the run's own id is known, so it can never be its own parent.
+        _safe(_link_parent, span, parent)
         recorder = _recorder
         _safe(recorder.open_run, span)
         session = _replay_session.get()
@@ -725,6 +747,16 @@ def run(
                 _safe(session.unbind_run, span)
             # Before the run span ends, so the count travels with it.
             _safe(recorder.close_run, span)
+
+
+def _link_parent(span: Span, parent: dict[str, str]) -> None:
+    if not parent or not span.get_span_context().is_valid:
+        return
+    own = format(span.get_span_context().trace_id, "032x")
+    if parent.get(A.RUN_PARENT_RUN_ID) == own:
+        logger.warning("agentflight: a run can't be its own parent (parent link ignored)")
+        return
+    span.set_attributes(parent)
 
 
 @dataclass
