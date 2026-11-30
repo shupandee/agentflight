@@ -140,13 +140,17 @@ The server includes a read-only viewer at `/ui`:
   page, which is cheap next to loading the events themselves.) A sub-agent run links to
   the run that started it; a parent lists its sub-agent runs and marks the span each one
   started from (see [Sub-agent runs](#sub-agent-runs)).
-- **Agents tab** (`/ui/runs/{id}/agents`, 0.5.0): one box per agent (lead agent,
-  workers, sub-agents) in a tree, each with its task, model, status, tokens (with new
-  input vs. cached input), LLM and tool calls, failures and its share of the run's tokens,
-  rolled up over everything below it; a summary line (who failed, who used most tokens),
-  sort by start, tokens or errors, and "show all nodes". Clicking a box opens the run
-  timeline for just that agent's subtree (`/ui/runs/{id}?span=<span_id>`) with its prompt
-  and final output at the top. See [Agents](#agents).
+- **Agents tab** (`/ui/runs/{id}/agents`, 0.5.0; on every run page, also for runs
+  without agents): one box per agent (lead agent, workers, sub-agents) in a tree, each
+  with its task, model, status, tokens (with new input vs. cached input), LLM and tool
+  calls and failures rolled up over everything below it, plus its **own** tokens (without
+  its sub-agents) and its own share of the run's tokens; a summary line (who failed, who
+  used the most own tokens), sort by start, own tokens or errors, and "show all nodes".
+  Clicking a box opens the run timeline for just that agent's subtree
+  (`/ui/runs/{id}?span=<span_id>`) with its prompt and final output at the top, in a card
+  coloured like its box (red for a failed agent). A run with no agents (any run recorded
+  before 0.5.0) says "No agents recorded in this run", keeps the `main` box with the
+  run's totals, and links "show all nodes" when it has node spans. See [Agents](#agents).
 - **Compare:** `/ui/diff?base=…&head=…` shows two runs side by side: matched spans as a
   tree with what changed in each, spans added or removed, run-level changes, and a panel
   with a span pair's values and text diffs. Values that couldn't be compared (redacted or
@@ -255,6 +259,20 @@ call.record(
   `tokens_in`), new input shows as 0 and is flagged "cache counts exceed input" instead of
   going negative.
 - Cost is still only what you pass (`cost_usd`); cached tokens don't change it.
+- **OTLP:** `gen_ai.usage.*` cache counts (such as `gen_ai.usage.cache_read_input_tokens`)
+  are **not mapped in 0.5.0**: they are kept as attributes, and the cached fields stay
+  `null` for OTLP sources. `tokens_in` is `gen_ai.usage.input_tokens` (or
+  `prompt_tokens`) **stored as reported**, not normalized: if the instrumentation's input
+  count excludes cached tokens (as Anthropic's API does), so does `tokens_in`. Spans
+  that carry `agentflight.llm.*` attributes are read as on `/v1/spans`.
+- **Migration `0006`** adds the columns and backfills them from stored attributes in
+  batches of 5,000 events (one transaction each): on one machine, 1,000,000 events took
+  11 s on SQLite and 30 s on Postgres 17, with concurrent reads and writes interleaving
+  ([measurements](docs/benchmarks/migration-0006-backfill-2026-11-30.md)). Downgrading it
+  (`AGENTFLIGHT_DATABASE_URL=... alembic downgrade 0005` from a checkout) drops the
+  columns; **on SQLite that rebuilds both tables** (`events` and `runs`), about 29 s per
+  1,000,000 events on the same machine.
+  On Postgres it is instant.
 
 ### Agents
 
@@ -301,8 +319,14 @@ nested under the launching tool call, or agent spans posted under the run's root
 the agent itself, or a loop is ignored (the agent goes under `main`).
 
 **Roll-ups** are computed when the view is read: each span belongs to its nearest agent
-ancestor (else `main`), and a box's totals include everything below it, sub-agents
-included. `main` equals the run's totals. Spans whose parent span hasn't been received
+ancestor (else `main`). A box's totals (`tokens_in`, `llm_calls`, ... at the top level
+of each box in the API) include everything below it, sub-agents included, and `main`
+equals the run's totals. Its **own** totals (`own` in the API) are its spans without its
+sub-agents' subtrees (a lead agent's own LLM calls, not its workers'), so the own totals
+of all boxes add up to the run's. `share` and `own_share` are the box's inclusive and own
+tokens (in + out) as a fraction of the run's. The "most own tokens" headline and
+`sort=tokens` use own tokens, so a parent doesn't outrank its workers just by including
+them. Spans whose parent span hasn't been received
 (yet) aren't dropped: they are grouped by the missing parent id as a "running" box
 ("node not received yet") under `main` and counted in its totals; when the parent arrives
 they move to its agent. Linked [sub-agent runs](#sub-agent-runs) appear as separate boxes
@@ -315,10 +339,13 @@ run's.
   redaction](#server-side-redaction-opt-in) (listed in `agentflight.redacted`) is still an
   agent, shown as "[redacted]". `agentflight.agent.*` keys are not protected, so a policy
   can mask or drop them; span names (`agent:<name>`) are structural and never redacted.
+- Nothing depends on the launching tool's name (`Agent`, `Task` or anything else): the
+  hierarchy comes from the span tree and `launch_span_id`; the name is only shown as
+  "launched from tool:<name>".
 - The view reads every span's columns (no payloads) for a run of up to
   `AGENTFLIGHT_MAX_AGENT_VIEW_SPANS` spans (default `50000`); above that the API answers
   `413` and the page says why and links to the timeline. One machine: 10,000 spans took
-  58 ms (SQLite) / 46 ms (Postgres 17) median, 50,000 spans 327 / 242 ms
+  65 ms (SQLite) / 45 ms (Postgres 17) median, 50,000 spans 340 / 283 ms
   ([measurements](docs/benchmarks/agents-view-2026-11-30.md), `scripts/bench_agents.py`).
 
 ### Sub-agent runs
@@ -503,7 +530,7 @@ the SDK:
 | --- | --- |
 | Span without a parent | Closes the run: its name is the run name, its status the run status (`unset` counts as `ok`, OpenTelemetry's convention). Until it arrives the run is `running`. |
 | Span without a parent that has an `agentflight.run.parent_run_id` attribute (explicit), or else span links into exactly one other trace (inferred; `AGENTFLIGHT_OTLP_INFER_PARENT_FROM_LINKS=false` turns this off) | The run is a [sub-agent run](#sub-agent-runs) of that run |
-| `gen_ai.operation.name` `chat`, `text_completion`, `generate_content` or `embeddings` (or a `gen_ai.request.model` / `gen_ai.system` / `gen_ai.provider.name` without an operation) | An `llm` event: model from `gen_ai.response.model`, else `gen_ai.request.model`; tokens from `gen_ai.usage.input_tokens` / `output_tokens` (or the older `prompt_tokens` / `completion_tokens`). These count in the run's call and token totals and the `model` filter. |
+| `gen_ai.operation.name` `chat`, `text_completion`, `generate_content` or `embeddings` (or a `gen_ai.request.model` / `gen_ai.system` / `gen_ai.provider.name` without an operation) | An `llm` event: model from `gen_ai.response.model`, else `gen_ai.request.model`; tokens from `gen_ai.usage.input_tokens` / `output_tokens` (or the older `prompt_tokens` / `completion_tokens`), stored as reported. `gen_ai.usage` cache counts are not mapped in 0.5.0 (kept as attributes; the cached-token fields stay `null`). These count in the run's call and token totals and the `model` filter. |
 | `gen_ai.operation.name` `execute_tool` (or a `gen_ai.tool.name` without an operation) | A `tool` event named by `gen_ai.tool.name` (the `tool` filter) |
 | Any other span | A `span` event |
 | Resource `service.name`, `service.namespace`, `service.version`, `deployment.environment(.name)` | Run metadata of the root span (the `meta=` filter) |
@@ -1586,7 +1613,7 @@ should ignore fields they don't know); a breaking change would mean `/v2`, serve
 | `GET` | `/v1/runs` | read | List runs, newest first, with token/cost/error totals. Paging: `limit` (1-500, default 50), `offset`. Filters (all must match): `status` (`running`, `ok`, `error`, `unknown`, `abandoned`), `name` (case-insensitive substring), `since_ns`/`until_ns` (run start, Unix ns), `has_errors`, `model`, `tool` (exact), `meta=key:value` (string metadata values, exact; up to 5), `parent_run_id` (the runs that run started), `has_parent` (`true`: only sub-agent runs, `false`: only top-level runs) |
 | `GET` | `/v1/runs/{run_id}` | read | One run with its events ordered by start time. Every event with payloads by default (what replay uses). `events_limit` (1-1000) and `events_offset` page the events; `payloads=false` leaves recorded payloads (messages, outputs, args, stack traces) out and lists them in each event's `omitted` |
 | `GET` | `/v1/runs/{run_id}/events/{span_id}` | read | One event with all of its payloads |
-| `GET` | `/v1/runs/{run_id}/agents` | read | The run's [agents](#agents) as a tree with roll-ups (`agents`: boxes of type `root`, `agent`, `node`, `pending`, `run`, in tree order with `depth` and `parent`). `all_nodes=true` adds plain nodes; `sort` (`start`, `tokens`, `errors`) orders siblings. `404` for an unknown or malformed id, `413` above `AGENTFLIGHT_MAX_AGENT_VIEW_SPANS` |
+| `GET` | `/v1/runs/{run_id}/agents` | read | The run's [agents](#agents) as a tree with roll-ups (`agents`: boxes of type `root`, `agent`, `node`, `pending`, `run`, in tree order with `depth` and `parent`; inclusive totals at the top level of each box, own totals in `own`, `share` / `own_share` of the run's tokens). `all_nodes=true` adds plain nodes; `sort` (`start`, `tokens` = own tokens, `errors`) orders siblings. `404` for an unknown or malformed id, `413` above `AGENTFLIGHT_MAX_AGENT_VIEW_SPANS` |
 | `GET` | `/v1/runs/{base_id}/diff/{head_id}` | read | [Compare two runs](#comparing-runs) (`RunDiff.to_dict()`). `payload_diffs=false` skips text diffs. `404` for an unknown or malformed id, `413` over `AGENTFLIGHT_MAX_DIFF_SPANS`/`AGENTFLIGHT_MAX_DIFF_CHARS`, `429` with `Retry-After` when `AGENTFLIGHT_MAX_CONCURRENT_DIFFS` diffs are running, `503` if the diff worker died |
 | `GET` | `/v1/runs/{run_id}/export` | read | The run as an [AgentFlight bundle](#export) (`application/x-ndjson`, `Content-Disposition` filename `agentflight-<id>.afb.jsonl`). `with_children`, `with_replay_source` add linked runs; `apply_policy=true` applies the server's redaction policy to the exported copy (`400` without one); `gzip=true` gzips it. `404` for an unknown or malformed id; `413` if the linked runs are more than `AGENTFLIGHT_MAX_EXPORT_RUNS` |
 | `GET` | `/v1/export` | read | Every run `GET /v1/runs` would list with the same filters, as one bundle; same options as above. `413` before streaming when more than `AGENTFLIGHT_MAX_EXPORT_RUNS` runs (linked runs included) would be exported |

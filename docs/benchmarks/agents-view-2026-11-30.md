@@ -12,16 +12,17 @@ run). Raw numbers: `agents-view-2026-11-30.json`.
 - Python: CPython 3.13.5, SQLAlchemy 2.1.9; SQLite 3.46.1 (file, WAL), PostgreSQL 17.12
 
 Median / p95 / max in ms; 10,000 spans: 25 repeats, 50,000 spans: 10 repeats, after 3
-warm-ups each.
+warm-ups each. Measured on the code with own totals (`own`, `own_share`), which the
+first measurement of the day didn't have.
 
 | Spans (stored characters) | | SQLite | Postgres 17 |
 | --- | --- | --- | --- |
-| 10,000 (16.6 M) | agents view | 58.5 / 61.6 / 97.2 | 45.9 / 50.0 / 92.5 |
-| | with "show all nodes" | 64.9 / 67.8 / 100.6 | 51.2 / 76.0 / 96.6 |
-| | *reference:* `span_tree_order` (the run page) | 21.8 / 27.1 / 58.9 | 15.4 / 48.8 / 71.6 |
-| 50,000 (82.8 M) | agents view | 327.2 / 354.4 / 390.0 | 241.9 / 264.4 / 336.0 |
-| | with "show all nodes" | 354.0 / 411.1 / 455.5 | 291.1 / 364.8 / 367.1 |
-| | *reference:* `span_tree_order` | 129.4 / 184.8 / 195.3 | 104.0 / 177.5 / 180.8 |
+| 10,000 (16.6 M) | agents view | 64.6 / 66.7 / 109.1 | 45.3 / 49.0 / 90.5 |
+| | with "show all nodes" | 71.4 / 77.4 / 110.7 | 56.0 / 64.9 / 110.5 |
+| | *reference:* `span_tree_order` (the run page) | 22.1 / 24.8 / 61.3 | 15.6 / 16.2 / 56.5 |
+| 50,000 (82.8 M) | agents view | 339.5 / 350.7 / 433.7 | 282.5 / 309.7 / 336.8 |
+| | with "show all nodes" | 398.9 / 468.5 / 476.4 | 335.3 / 403.0 / 414.6 |
+| | *reference:* `span_tree_order` | 130.6 / 194.1 / 206.4 | 104.6 / 170.3 / 175.3 |
 
 Roughly linear in spans. 50,000 is the default `AGENTFLIGHT_MAX_AGENT_VIEW_SPANS`;
 above it the API answers `413` and the page explains why.
