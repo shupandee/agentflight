@@ -4,7 +4,7 @@ All notable changes to AgentFlight. The HTTP API is versioned by its `/v1` prefi
 "HTTP API versioning" under 0.1.0); every change that can break a client is listed under
 **Behaviour changes**.
 
-## 0.5.1 (unreleased)
+## 0.5.1 (2026-12-01)
 
 A fix for concurrent ingest, and timestamps in the server log. No database migration, no
 change to the bundle format or to `/v1` (one more case of an existing `503`).
