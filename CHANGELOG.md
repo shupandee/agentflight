@@ -4,6 +4,106 @@ All notable changes to AgentFlight. The HTTP API is versioned by its `/v1` prefi
 "HTTP API versioning" under 0.1.0); every change that can break a client is listed under
 **Behaviour changes**.
 
+## 0.5.0 (2026-12-01)
+
+The Agents view, and cached-input token counts. **Database migration `0006`** (run
+`agentflight-server migrate`; the Compose setup applies it on start). No change to the
+bundle format (`schema_version: 1`; bundles from 0.4.x import unchanged). `/v1` gains one endpoint and optional fields only.
+
+### Added
+
+- **Agents tab** (`/ui/runs/{id}/agents`) and **`GET /v1/runs/{id}/agents`** (read
+  permission): one box per agent with its task, model, status, duration, tokens (new
+  input vs. cache read / cache write), LLM and tool calls, distinct failures and
+  sub-agent count rolled up over its subtree (inclusive), plus its **own** totals (its
+  spans without its sub-agents' subtrees) and its own and inclusive share of the run's
+  tokens (`own`, `own_share`, `share` in the API); a summary line (who failed, who used
+  the most **own** tokens, running groups, linked runs); sort by start, own tokens or
+  errors; "show all nodes" (`all_nodes=true`). Connector lines and bars are CSS and SVG
+  only: no JavaScript, no inline style, the Content-Security-Policy is unchanged.
+  - The tab is on every run page. A run with no agents (every run recorded before
+    0.5.0, including node spans without `agentflight.agent.name`) says "No agents
+    recorded in this run", keeps the `main` box with the run's totals, and links "show
+    all nodes" when the run has node spans.
+  - An agent is a `node` span with **`agentflight.agent.name`** (required marker), and
+    optional `agentflight.agent.task`, `agentflight.agent.model`,
+    `agentflight.agent.launch_span_id`; prompt and final output are
+    `agentflight.node.input` / `agentflight.node.output`. A node whose name was removed by
+    server-side redaction (listed in `agentflight.redacted`) stays an agent.
+  - Parent agent: the nearest agent ancestor in the span tree, else the nearest agent at
+    or above the span named by `launch_span_id`, else the run (`main`). A dangling,
+    self-referencing or looping `launch_span_id` is ignored.
+  - Spans whose parent span hasn't been received are grouped by the missing parent as a
+    "running" box under `main`; they are never left out of the totals. `main` equals the
+    run's stored totals.
+  - Linked sub-agent runs are separate boxes under the agent whose span started them,
+    with their own totals (not added to the parent run's).
+  - Runs over **`AGENTFLIGHT_MAX_AGENT_VIEW_SPANS`** spans (default `50000`) get `413`
+    from the API and a plain explanation on the page.
+- **Agent drill-down:** `/ui/runs/{id}?span=<span_id>` shows the timeline of one span's
+  subtree (paged, "load more" keeps the filter) with the agent's name, task, model,
+  error, prompt and final output (marked when redacted or truncated) at the top, in a
+  card with the same status colouring as the agent's box (red border for a failed
+  agent).
+- **`agentflight.agent(name, *, task, model, launch_span_id, input)`** (SDK): a context
+  manager recording an agent span; `handle.input` / `handle.output` set the prompt and
+  report through the `redact` hook and `max_attr_chars`.
+- **LangGraph `agent_nodes`:** `AgentFlightCallbackHandler(agent_nodes=...)` (names or a
+  `(name, metadata) -> bool` function) marks nodes as agents, with task and model from the
+  node's metadata, else the model of its first model call. The default marks none.
+- **Cached input tokens:** `agentflight.llm.cache_read_tokens` /
+  `agentflight.llm.cache_write_tokens`, sub-counts of `agentflight.llm.tokens_in`, which
+  is defined as the **total input including cached tokens**. Stored in new
+  `tokens_cache_read` / `tokens_cache_write` columns on events and runs (summed; `null`
+  when not reported), returned in run summaries, shown on the run page ("Input
+  breakdown") and the Agents tab ("new input" = total - read - write, clamped at 0 and
+  flagged if the sub-counts exceed the total). Only non-negative integers are accepted
+  (never coerced to 0). Both keys are protected from server-side redaction, like the
+  other token counts.
+  - `LLMCall.record(..., cache_read_tokens=, cache_write_tokens=,
+    input_includes_cache=True, usage=None)` and `agentflight.normalize_usage(usage)`
+    normalize Anthropic (input excludes cache: summed), OpenAI Chat Completions and
+    Responses (input includes cache: kept, `cached_tokens` is the read count) and
+    LangChain `usage_metadata`.
+  - The OpenAI integration records `prompt_tokens_details.cached_tokens`; the LangGraph
+    handler records `input_token_details.cache_read` / `cache_creation`.
+- `scripts/bench_agents.py` and `scripts/bench_migration_0006.py`, with one-machine
+  results in `docs/benchmarks/`. `scripts/smoke_release.py` checks the agents view
+  (a sub-agent with own vs inclusive totals, a failed agent, an orphan group, cache
+  sub-counts within `tokens_in`, the `413` cap) for 0.5.0 and later.
+
+### Migration `0006`
+
+Adds nullable `tokens_cache_read` / `tokens_cache_write` (BIGINT) to `events` and `runs`
+and backfills them from stored attributes: 5,000 events per UPDATE, one transaction per
+batch, in primary-key order, then run totals 500 runs per UPDATE. Values that aren't
+non-negative integers are left `null`. One machine, 1,000,000 events (1.66 GB): **11.0 s
+on SQLite** (write lock held at most 121 ms at a time, median 48 ms; a concurrent writer
+interleaved with no errors, worst wait 745 ms) and **30.5 s on Postgres 17** (row locks
+only; concurrent reads and writes not blocked) ([measurements](docs/benchmarks/migration-0006-backfill-2026-11-30.md)).
+**Downgrading 0006 on SQLite rebuilds both tables** (`events` and `runs`; about 29 s per
+1,000,000 events on the same machine: 28.8 s measured); on Postgres it drops the columns
+instantly (0.02 s). Import recomputes the columns from the attributes, so
+bundles need no change.
+
+### Behaviour changes
+
+- `tokens_in` is documented as total input including cached tokens. Clients that
+  recorded Anthropic's `input_tokens` (which excludes cache) as `tokens_in` undercounted;
+  pass `usage=` or `input_includes_cache=False` to record the total.
+- Span names (`agent:<name>`) are structural and never redacted, like other span names.
+
+### Not in 0.5.0
+
+- **OTLP `gen_ai.usage.*` cache counts are not mapped** (for example
+  `gen_ai.usage.cache_read_input_tokens`): they are kept as attributes, and the cached
+  fields (`tokens_cache_read` / `tokens_cache_write`, "new input") stay `null` for OTLP
+  sources. OTLP input tokens are stored **as reported** in `gen_ai.usage.input_tokens`
+  (or `prompt_tokens`), not normalized to include cache: an instrumentation that reports
+  input without cached tokens gives `tokens_in` without them. Spans with
+  `agentflight.llm.*` attributes sent over OTLP are read as on `/v1/spans`.
+- An agents summary in `/ui/diff` (0.5.1).
+
 ## 0.4.1 (2026-11-30)
 
 A patch release from dogfooding 0.4.0 with a client and the server on one Windows laptop.

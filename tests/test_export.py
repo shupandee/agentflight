@@ -738,7 +738,7 @@ def test_export_refuses_unmigrated_database(
         conn.execute(text("CREATE TABLE alembic_version (version_num VARCHAR(32))"))
         conn.execute(text("INSERT INTO alembic_version VALUES ('0004')"))
     assert main(["export", A_RUN, "--url", url, "-o", str(tmp_path / "x.jsonl")]) == 2
-    assert "at revision 0004, not 0005" in capsys.readouterr().err
+    assert "at revision 0004, not 0006" in capsys.readouterr().err
     assert not (tmp_path / "x.jsonl").exists()
 
 

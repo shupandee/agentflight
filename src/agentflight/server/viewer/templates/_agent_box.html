@@ -1,0 +1,46 @@
+{# One box of the agents view. Every value is autoescaped. #}
+{% from "_status.html" import box_class, pct %}
+{% set b = box %}
+{% set has_sub = b.own.tokens != b.tokens %}
+<div class="abox {{ box_class(b) }}{% if highlights.top and highlights.top.id == b.id %} is-top{% endif %}">
+  <div class="aline1">
+    {% if b.type == "run" %}
+    <a class="aname" href="/ui/runs/{{ b.run_id }}">{{ b.name or "(unnamed run)" }}</a> <span class="tag">separate run</span>
+    {% elif b.type == "root" %}
+    <span class="aname">main</span> <span class="muted">{{ b.name or "" }}</span>
+    {% elif b.type == "pending" %}
+    <a class="aname" href="/ui/runs/{{ view.run_id }}?{{ {'span': b.span_id} | qs }}">agent <span class="id">{{ b.span_id }}</span></a> <span class="tag">node not received yet</span>
+    {% else %}
+    <a class="aname" href="/ui/runs/{{ view.run_id }}?{{ {'span': b.span_id} | qs }}">{{ b.name if b.name is not none else "(unnamed)" }}</a>{% if b.type == "node" %} <span class="tag">graph node</span>{% endif %}
+    {% if "name" in b.redacted %}<span class="redacted">name redacted</span>{% endif %}
+    {% endif %}
+    {% if b.task %}<span class="atask" title="{{ b.task }}">{{ b.task }}</span>{% endif %}
+    {% if "task" in b.redacted %}<span class="redacted">task redacted</span>{% endif %}
+    <span class="aright">
+      {% if b.model %}<span class="amodel">{{ b.model }}{% if b.model_inferred %} <span class="muted">(inferred)</span>{% endif %}</span>{% endif %}
+      <span class="status st-{{ b.status }}">{{ b.status }}</span>
+      <span class="adur">{{ b.duration_ms | duration }}</span>
+    </span>
+  </div>
+  <div class="aline2">
+    <span title="tokens in (total input, cached included) / out{{ ', including sub-agents' if has_sub else '' }}">in <strong>{{ b.tokens_in | compact }}</strong> / out <strong>{{ b.tokens_out | compact }}</strong>{% if has_sub %} <span class="muted">incl. sub-agents</span>{% endif %}</span>
+    {% if b.tokens_new_input is not none %}
+    <span class="cache">new input {{ b.tokens_new_input | compact }}{% if b.tokens_cache_read is not none %} · cache read {{ b.tokens_cache_read | compact }}{% endif %}{% if b.tokens_cache_write is not none %} · cache write {{ b.tokens_cache_write | compact }}{% endif %}{% if b.cache_counts_exceed_input %} <span class="warn">cache counts exceed input</span>{% endif %}</span>
+    {% endif %}
+    <span>{{ b.llm_calls | number }} LLM</span>
+    <span>{{ b.tool_calls | number }} tools</span>
+    <span class="{% if b.errors %}bad{% endif %}">{{ b.errors | number }} failure{% if b.errors != 1 %}s{% endif %}{% if b.error_events != b.errors %} <span class="muted">({{ b.error_events | number }} error events)</span>{% endif %}</span>
+    {% if b.sub_agents %}<span class="muted">incl. {{ b.sub_agents }} sub-agent{% if b.sub_agents != 1 %}s{% endif %}</span>{% endif %}
+    {% if b.launched_from %}<span class="muted">launched from {{ b.launched_from.name }}</span>{% endif %}
+    {% if b.type != "run" and not has_sub %}<span class="ashare" title="share of the run's tokens">{{ pct(b.own_share) }} of run</span>{% endif %}
+    {% if b.type not in ("root", "run") and not has_sub %}<svg class="share" viewBox="0 0 1000 8" preserveAspectRatio="none" aria-hidden="true"><rect class="incl" x="0" y="0" width="{{ highlights.share.get(b.id, 0) }}" height="8" rx="2"></rect><rect class="mine" x="0" y="0" width="{{ highlights.own_share.get(b.id, 0) }}" height="8" rx="2"></rect></svg>{% endif %}
+  </div>
+  {% if has_sub and b.type != "run" %}
+  <div class="aline3">
+    <span class="own" title="this box's own spans, without its sub-agents' subtrees">own in <strong>{{ b.own.tokens_in | compact }}</strong> / out <strong>{{ b.own.tokens_out | compact }}</strong> · {{ b.own.llm_calls | number }} LLM · {{ b.own.tool_calls | number }} tools</span>
+    <span class="ashare" title="share of the run's tokens: own, and with sub-agents">{{ pct(b.own_share) }} of run own <span class="muted">· {{ pct(b.share) }} with sub-agents</span></span>
+    {% if b.type != "root" %}<svg class="share" viewBox="0 0 1000 8" preserveAspectRatio="none" aria-hidden="true"><rect class="incl" x="0" y="0" width="{{ highlights.share.get(b.id, 0) }}" height="8" rx="2"></rect><rect class="mine" x="0" y="0" width="{{ highlights.own_share.get(b.id, 0) }}" height="8" rx="2"></rect></svg>{% endif %}
+  </div>
+  {% endif %}
+  {% if b.status == "error" and b.status_message %}<div class="errmsg aerr">{{ b.status_message }}</div>{% endif %}
+</div>

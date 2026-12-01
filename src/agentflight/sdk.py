@@ -36,6 +36,8 @@ from agentflight import attributes as A
 from agentflight._queue import DropCountingBatchProcessor
 from agentflight._spool import DEFAULT_SPOOL_MAX_AGE_SECONDS, DEFAULT_SPOOL_MAX_BYTES, Spool
 from agentflight.exporter import DEFAULT_MAX_ATTEMPTS, AgentFlightExporter
+from agentflight.usage import Usage, normalize_usage, total_input
+from agentflight.usage import count as usage_count
 
 logger = logging.getLogger("agentflight")
 
@@ -769,6 +771,8 @@ class LLMCall:
     tokens_in: int | None = None
     tokens_out: int | None = None
     cost_usd: float | None = None
+    cache_read_tokens: int | None = None
+    cache_write_tokens: int | None = None
     # True when a replay served this call from a recording; ``response`` holds the output.
     replayed: bool = False
     _start: float = field(default_factory=time.perf_counter)
@@ -780,13 +784,54 @@ class LLMCall:
         tokens_in: int | None = None,
         tokens_out: int | None = None,
         cost_usd: float | None = None,
+        cache_read_tokens: int | None = None,
+        cache_write_tokens: int | None = None,
+        input_includes_cache: bool = True,
+        usage: Any = None,
     ) -> None:
-        """Attach the model's response and usage. Never raises."""
+        """Attach the model's response and usage. Never raises.
+
+        ``tokens_in`` is recorded as the total input including cached tokens;
+        ``cache_read_tokens`` / ``cache_write_tokens`` are sub-counts of it. Pass
+        ``input_includes_cache=False`` when your ``tokens_in`` excludes cached tokens (as
+        Anthropic's ``input_tokens`` does) and it is normalised to
+        ``tokens_in + cache_read_tokens + cache_write_tokens``. Or pass the provider's
+        ``usage`` object or dict and let :func:`agentflight.usage.normalize_usage` read it;
+        explicit keyword arguments win over values read from ``usage``.
+        """
         self.response = response
-        self.tokens_in = tokens_in
-        self.tokens_out = tokens_out
         self.cost_usd = cost_usd
+        _safe(
+            self._set_usage,
+            tokens_in,
+            tokens_out,
+            cache_read_tokens,
+            cache_write_tokens,
+            input_includes_cache,
+            usage,
+        )
         _safe(self._set_attributes)
+
+    def _set_usage(
+        self,
+        tokens_in: int | None,
+        tokens_out: int | None,
+        cache_read: Any,
+        cache_write: Any,
+        input_includes_cache: bool,
+        usage: Any,
+    ) -> None:
+        from_usage = normalize_usage(usage) if usage is not None else Usage()
+        read = _cache_count("cache_read_tokens", cache_read)
+        write = _cache_count("cache_write_tokens", cache_write)
+        if tokens_in is not None and not input_includes_cache:
+            tokens_in = total_input(
+                _usage_count(tokens_in), read, write, input_includes_cache=False
+            )
+        self.tokens_in = tokens_in if tokens_in is not None else from_usage.tokens_in
+        self.tokens_out = tokens_out if tokens_out is not None else from_usage.tokens_out
+        self.cache_read_tokens = read if read is not None else from_usage.cache_read_tokens
+        self.cache_write_tokens = write if write is not None else from_usage.cache_write_tokens
 
     def _set_attributes(self) -> None:
         _set_payload(self.span, A.LLM_RESPONSE, self.response)
@@ -794,8 +839,29 @@ class LLMCall:
             self.span.set_attribute(A.LLM_TOKENS_IN, int(self.tokens_in))
         if self.tokens_out is not None:
             self.span.set_attribute(A.LLM_TOKENS_OUT, int(self.tokens_out))
+        if self.cache_read_tokens is not None:
+            self.span.set_attribute(A.LLM_CACHE_READ_TOKENS, self.cache_read_tokens)
+        if self.cache_write_tokens is not None:
+            self.span.set_attribute(A.LLM_CACHE_WRITE_TOKENS, self.cache_write_tokens)
         if self.cost_usd is not None:
             self.span.set_attribute(A.LLM_COST_USD, float(self.cost_usd))
+
+
+def _usage_count(value: Any) -> int | None:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _cache_count(name: str, value: Any) -> int | None:
+    """A cache token sub-count if it is a non-negative int; else None with a warning."""
+    if value is None:
+        return None
+    checked = usage_count(value)
+    if checked is None:
+        logger.warning("agentflight: %s must be a non-negative integer (ignored)", name)
+    return checked
 
 
 @contextmanager
@@ -922,6 +988,96 @@ def tool(
     if func is not None:
         return decorate(func)
     return decorate
+
+
+@dataclass
+class AgentHandle:
+    """Handle yielded by :func:`agent`. Set ``input`` (the prompt or task the agent was
+    given) and ``output`` (its final report) at any time before the block ends."""
+
+    span: Span
+    name: str
+    _input: Any = field(default=None, repr=False)
+    _output: Any = field(default=None, repr=False)
+
+    @property
+    def span_id(self) -> str | None:
+        """This agent's span id (16 hex), e.g. for a sub-agent's ``launch_span_id``."""
+        context = self.span.get_span_context()
+        return format(context.span_id, "016x") if context.is_valid else None
+
+    @property
+    def input(self) -> Any:
+        return self._input
+
+    @input.setter
+    def input(self, value: Any) -> None:
+        self._input = value
+        _safe(_set_payload, self.span, A.NODE_INPUT, value)
+
+    @property
+    def output(self) -> Any:
+        return self._output
+
+    @output.setter
+    def output(self, value: Any) -> None:
+        self._output = value
+        _safe(_set_payload, self.span, A.NODE_OUTPUT, value)
+
+
+def _agent_attrs(
+    name: str, task: str | None, model: str | None, launch_span_id: str | None
+) -> dict[str, Any]:
+    out: dict[str, Any] = {A.KIND: A.NODE, A.NODE_NAME: name, A.AGENT_NAME: name}
+    if task is not None:
+        out[A.AGENT_TASK] = str(task)
+    if model is not None:
+        out[A.AGENT_MODEL] = str(model)
+    if launch_span_id is not None:
+        if isinstance(launch_span_id, str) and _SPAN_ID.fullmatch(launch_span_id):
+            out[A.AGENT_LAUNCH_SPAN_ID] = launch_span_id
+        else:
+            logger.warning(
+                "agentflight: launch_span_id %r is not a 16-char hex span id (ignored)",
+                launch_span_id,
+            )
+    return out
+
+
+@contextmanager
+def agent(
+    name: str,
+    *,
+    task: str | None = None,
+    model: str | None = None,
+    launch_span_id: str | None = None,
+    input: Any = None,
+) -> Iterator[AgentHandle]:
+    """Record an agent (a lead agent, worker or sub-agent) as a ``node`` span marked with
+    ``agentflight.agent.name``, so the viewer's agents view gives it a box. Everything
+    recorded inside belongs to it.
+
+    ``task`` is a short human title of what it was asked to do, ``model`` the model it
+    runs on. Agents nest under the span open when they start (usually the tool call that
+    launched them); ``launch_span_id`` names the launching span when the agent isn't
+    started inside it. Usage::
+
+        with agentflight.agent("researcher", task="Find flaky tests", model="m") as a:
+            a.input = prompt
+            ...
+            a.output = report
+
+    An exception marks the agent ``error`` and propagates; recording never raises.
+    """
+
+    def attrs() -> dict[str, Any]:
+        out = _agent_attrs(name, task, model, launch_span_id)
+        if input is not None:
+            out[A.NODE_INPUT] = _Payload(input)
+        return out
+
+    with _span(f"agent:{name}", attrs) as span:
+        yield AgentHandle(span=span, name=name, _input=input)
 
 
 def decision(name: str, choice: Any, *, reason: str | None = None) -> None:

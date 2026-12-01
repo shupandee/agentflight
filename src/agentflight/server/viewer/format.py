@@ -185,6 +185,18 @@ def number(value: int | float | None) -> str:
     return "—" if value is None else f"{value:,}"
 
 
+def compact(value: int | float | None) -> str:
+    """Token counts at a glance: 950, 12.3k, 8.24M."""
+    if value is None:
+        return "—"
+    n = float(value)
+    for limit, suffix in ((1e9, "B"), (1e6, "M"), (1e3, "k")):
+        if abs(n) >= limit:
+            scaled = n / limit
+            return f"{scaled:.2f}{suffix}" if abs(scaled) < 10 else f"{scaled:.1f}{suffix}"
+    return f"{int(n):,}"
+
+
 def cost(value: float | None) -> str:
     if value is None:
         return "—"
@@ -244,6 +256,7 @@ FILTERS = {
     "duration": duration,
     "offset_ms": offset_ms,
     "number": number,
+    "compact": compact,
     "cost": cost,
     "pretty": pretty,
     "qs": query_string,

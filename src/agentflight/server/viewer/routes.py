@@ -18,7 +18,7 @@ from starlette.datastructures import MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from agentflight import __version__, diff
-from agentflight.server import diffing, service
+from agentflight.server import agents, diffing, service
 from agentflight.server.auth import permissions_for
 from agentflight.server.models import Run
 from agentflight.server.schemas import RunSummary
@@ -208,15 +208,21 @@ def run_list_table(request: Request, db: DB) -> Response:
 
 
 def _timeline_page(
-    request: Request, db: Session, run_id: str, offset: int
+    request: Request, db: Session, run_id: str, offset: int, span: str | None = None
 ) -> dict[str, Any] | None:
-    # Paged and payload-free, like the run API, but in span tree order with depths.
+    # Paged and payload-free, like the run API, but in span tree order with depths. With
+    # ``span``: only that span's subtree (an agent's box in the agents view).
     found = service.get_run_tree_page(
-        db, run_id, offset=offset, limit=EVENTS_PAGE, abandoned_before_ns=_abandoned_before(request)
+        db,
+        run_id,
+        offset=offset,
+        limit=EVENTS_PAGE,
+        abandoned_before_ns=_abandoned_before(request),
+        root=span,
     )
     if found is None:
         return None
-    run, depths = found
+    run, depths, total = found
     children = service.child_runs(
         db, run_id, limit=CHILD_RUNS_SHOWN, abandoned_before_ns=_abandoned_before(request)
     )
@@ -236,32 +242,115 @@ def _timeline_page(
         "spawned_at": spawned_at,
         "parent_name": parent.name if parent else None,
         "parent_known": parent is not None,
-        "next_offset": offset + EVENTS_PAGE if offset + EVENTS_PAGE < run.event_count else None,
+        "span": span,
+        "subtree_count": total,
+        "next_offset": offset + EVENTS_PAGE if offset + EVENTS_PAGE < total else None,
     }
 
 
+def _valid_span(span: str | None) -> bool:
+    return span is None or service.valid_span_id(span)
+
+
 @router.get("/runs/{run_id}", response_class=HTMLResponse, dependencies=[Viewer])
-def run_page(request: Request, db: DB, run_id: str) -> Response:
-    page = _timeline_page(request, db, run_id, 0)
+def run_page(request: Request, db: DB, run_id: str, span: str | None = None) -> Response:
+    page = _timeline_page(request, db, run_id, 0, span) if _valid_span(span) else None
     if page is None:
         return _render(request, "not_found.html", status_code=404, what="run")
+    focus = None
+    if span is not None:
+        event = service.get_event(db, run_id, span)
+        if event is None and not page["events"]:
+            return _render(request, "not_found.html", status_code=404, what="span")
+        settings: Settings = request.app.state.settings
+        abandoned = _abandoned_before(request)
+        box = agents.box_for_span(
+            db,
+            run_id,
+            span,
+            max_spans=settings.max_agent_view_spans,
+            abandoned_before_ns=abandoned,
+        )
+        if box is None:  # a plain span, or a run over the agents-view cap
+            run_status = page["run"]["status"]
+            box = {
+                "type": "pending" if event is None else "span",
+                "status": agents.span_status(event.status, event.end_time_ns, run_status)
+                if event is not None
+                else ("running" if run_status == "running" else "unknown"),
+                "errors": 0,
+            }
+        focus = {"span_id": span, "event": event.model_dump() if event else None, "box": box}
     root = None
     root_span_id = page["run"].get("root_span_id")
     if root_span_id:
         event = service.get_event(db, run_id, root_span_id)
         root = event.model_dump() if event else None
-    return _render(request, "run.html", replay=replay_info(root), **page)
+    return _render(request, "run.html", replay=replay_info(root), focus=focus, **page)
 
 
 @router.get("/runs/{run_id}/events", response_class=HTMLResponse, dependencies=[Viewer])
 def run_events(
-    request: Request, db: DB, run_id: str, offset: Annotated[int, Query(ge=0)] = 0
+    request: Request,
+    db: DB,
+    run_id: str,
+    offset: Annotated[int, Query(ge=0)] = 0,
+    span: str | None = None,
 ) -> Response:
     """More timeline rows (htmx "load more")."""
-    page = _timeline_page(request, db, run_id, offset)
+    page = _timeline_page(request, db, run_id, offset, span) if _valid_span(span) else None
     if page is None:
         return _render(request, "not_found.html", status_code=404, what="run")
     return _render(request, "_timeline_rows.html", **page)
+
+
+@router.get("/runs/{run_id}/agents", response_class=HTMLResponse, dependencies=[Viewer])
+def agents_page(
+    request: Request,
+    db: DB,
+    run_id: str,
+    all_nodes: bool = False,
+    sort: str = "start",
+) -> Response:
+    """The run's agents: a box per agent with roll-ups (see agentflight.server.agents)."""
+    settings: Settings = request.app.state.settings
+    sort = sort if sort in agents.SORTS else "start"
+    run = db.get(Run, run_id)
+    if run is None:
+        return _render(request, "not_found.html", status_code=404, what="run")
+    summary = service.summarize(run, _abandoned_before(request)).model_dump()
+    try:
+        view = agents.agents_view(
+            db,
+            run_id,
+            max_spans=settings.max_agent_view_spans,
+            all_nodes=all_nodes,
+            sort=sort,
+            abandoned_before_ns=_abandoned_before(request),
+        )
+    except agents.AgentsTooLarge as exc:
+        return _render(
+            request,
+            "agents.html",
+            status_code=413,
+            run=summary,
+            view=None,
+            too_large={"spans": exc.spans, "limit": exc.limit},
+            all_nodes=all_nodes,
+            sort=sort,
+        )
+    if view is None:
+        return _render(request, "not_found.html", status_code=404, what="run")
+    return _render(
+        request,
+        "agents.html",
+        run=summary,
+        view=view,
+        highlights=agents.highlights(view),
+        too_large=None,
+        all_nodes=all_nodes,
+        sort=sort,
+    )
 
 
 @router.get("/runs/{run_id}/events/{span_id}", response_class=HTMLResponse, dependencies=[Viewer])

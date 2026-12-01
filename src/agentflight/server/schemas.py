@@ -81,8 +81,12 @@ class RunSummary(BaseModel):
     tool_calls: int
     errors: int  # distinct logical failures
     error_events: int  # every event with error status
-    tokens_in: int
+    tokens_in: int  # total input, cached tokens included
     tokens_out: int
+    # Sub-counts of tokens_in: input read from / written to the provider's prompt cache.
+    # null when no event of the run reported them (not 0).
+    tokens_cache_read: int | None = None
+    tokens_cache_write: int | None = None
     cost_usd: float | None
     # Spans the SDK reported dropping (full export queue) before the run ended; the
     # recording is incomplete when this is above 0. Best effort: see the README.

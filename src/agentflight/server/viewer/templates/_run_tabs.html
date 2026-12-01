@@ -1,0 +1,4 @@
+<nav class="tabs" aria-label="Run views">
+  <a href="/ui/runs/{{ run.id }}"{% if tab == "timeline" %} class="active" aria-current="page"{% endif %}>Timeline</a>
+  <a href="/ui/runs/{{ run.id }}/agents"{% if tab == "agents" %} class="active" aria-current="page"{% endif %}>Agents</a>
+</nav>

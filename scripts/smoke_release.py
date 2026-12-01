@@ -20,8 +20,11 @@ server's key in ``AGENTFLIGHT_ADMIN_API_KEY`` and a client's ingest key in the i
 mixed batch (``202``: good spans stored, the bad one rejected), diff (API, and the CLI's
 exit codes 1 and 0), export (API and CLI), CLI import into a fresh database with the same
 ``content_sha256`` values, an HTTP dry-run import (``unchanged``), and the viewer's
-security headers on ``/ui/login``, ``/ui/runs/...`` and ``/ui/diff``. Exits non-zero on
-the first failure.
+security headers on ``/ui/login``, ``/ui/runs/...`` and ``/ui/diff``. From 0.5.0 also the
+agents view on a hook-shaped run (a lead agent with a sub-agent, own vs inclusive totals,
+a failed agent, an orphan "running" group, cache sub-counts within ``tokens_in``, the
+Agents tab and the failed agent's subtree page) and its ``413`` cap
+(``AGENTFLIGHT_MAX_AGENT_VIEW_SPANS``). Exits non-zero on the first failure.
 """
 
 from __future__ import annotations
@@ -225,6 +228,9 @@ def installed(expect_version: str | None) -> None:
         env.update(AGENTFLIGHT_API_KEY=key)
         env.pop("AGENTFLIGHT_ADMIN_API_KEY", None)
         env.pop("AGENTFLIGHT_API_KEYS", None)
+    agents_release = _version(version) >= (0, 5, 0)
+    if agents_release:
+        env["AGENTFLIGHT_MAX_AGENT_VIEW_SPANS"] = str(AGENT_VIEW_CAP)
     subprocess.run([server, "migrate"], cwd=work, env=env, check=True, capture_output=True)
     check(True, "agentflight-server migrate")
     with socket.socket() as s:
@@ -389,6 +395,8 @@ def installed(expect_version: str | None) -> None:
             status, headers, page = request(base + path, headers={"Cookie": cookie})
             check(status == 200 and a.encode() in page, f"GET {path.split('?')[0]} signed in")
             _check_headers(path.split("?")[0], headers)
+        if agents_release:
+            check_agents(base, key, cookie)
     finally:
         proc.terminate()
         proc.wait(10)
@@ -408,6 +416,171 @@ def installed(expect_version: str | None) -> None:
         check(key not in text and client_key not in text, "no key in the server log")
     shutil.rmtree(work, ignore_errors=True)
     print("end-to-end smoke test passed", flush=True)
+
+
+AGENT_VIEW_CAP = 40  # AGENTFLIGHT_MAX_AGENT_VIEW_SPANS for the smoke server
+
+
+def check_agents(base: str, key: str, cookie: str) -> None:
+    """0.5.0+: the agents view and cached-token totals on a run posted the way a hook
+    posts it (agent nodes under the root span, linked by launch_span_id)."""
+    trace = secrets.token_hex(16)
+    ids = iter(range(1, 1000))
+
+    def span(parent: str | None, name: str, status: str = "ok", **attrs: Any) -> dict[str, Any]:
+        n = next(ids)
+        out: dict[str, Any] = {
+            "trace_id": trace,
+            "span_id": f"{n:016x}",
+            "parent_span_id": parent,
+            "name": name,
+            "start_time_ns": 1_000 * n,
+            "end_time_ns": 1_000 * n + 500,
+            "status": status,
+            "attributes": attrs,
+        }
+        if status == "error":
+            out["status_message"] = f"{name} failed"
+        return out
+
+    def llm(parent: str, tokens_in: int, read: int | None, write: int | None) -> dict[str, Any]:
+        cache = {}
+        if read is not None:
+            cache["agentflight.llm.cache_read_tokens"] = read
+        if write is not None:
+            cache["agentflight.llm.cache_write_tokens"] = write
+        return span(
+            parent,
+            "llm:m",
+            **{
+                "agentflight.kind": "llm",
+                "agentflight.llm.model": "m",
+                "agentflight.llm.tokens_in": tokens_in,
+                "agentflight.llm.tokens_out": 10,
+                **cache,
+            },
+        )
+
+    def agent(name: str, status: str = "ok", **attrs: Any) -> dict[str, Any]:
+        return span(
+            root["span_id"],
+            f"agent:{name}",
+            status,
+            **{"agentflight.kind": "node", "agentflight.agent.name": name, **attrs},
+        )
+
+    root = span(None, "run:agents-smoke", **{"agentflight.kind": "run"})
+    lead = agent("lead", **{"agentflight.agent.task": "lead the work"})
+    launch = span(
+        lead["span_id"],
+        "tool:Agent",
+        **{"agentflight.kind": "tool", "agentflight.tool.name": "Agent"},
+    )
+    worker = agent("worker", **{"agentflight.agent.launch_span_id": launch["span_id"]})
+    failure = {"agentflight.failure.id": secrets.token_hex(8)}  # one failure, two spans
+    failed = agent("broken", "error", **failure)
+    solo = agent("solo")  # more own tokens than lead, fewer than lead with its sub-agent
+    missing = f"{next(ids):016x}"  # an agent node not received (yet)
+    spans = [
+        root,
+        lead,
+        llm(lead["span_id"], 1_000, 600, 100),
+        launch,
+        worker,
+        llm(worker["span_id"], 5_000, 4_000, 500),
+        failed,
+        span(failed["span_id"], "tool:Bash", "error", **{"agentflight.kind": "tool", **failure}),
+        llm(missing, 700, None, None),
+        solo,
+        llm(solo["span_id"], 2_000, None, None),
+    ]
+    status = request(f"{base}/v1/spans", key, json.dumps({"spans": spans}).encode(), JSON)[0]
+    check(status == 202, f"agents run ingested ({status})")
+
+    status, _, body = request(f"{base}/v1/runs/{trace}/agents", key)
+    check(status == 200, f"GET /v1/runs/{{id}}/agents ({status})")
+    view = json.loads(body)
+    boxes = {b["name"] if b["type"] == "agent" else b["type"]: b for b in view["agents"]}
+    check(
+        view["agent_count"] == 4 and view["pending_count"] == 1,
+        f"4 agents and 1 running group ({view['agent_count']}, {view['pending_count']})",
+    )
+    w, ld = boxes["worker"], boxes["lead"]
+    check(w["parent"] == lead["span_id"], "the sub-agent's parent comes from launch_span_id")
+    check(
+        (ld["tokens_in"], ld["own"]["tokens_in"]) == (6_000, 1_000)
+        and w["tokens_in"] == w["own"]["tokens_in"] == 5_000,
+        f"own vs inclusive: lead {ld['own']['tokens_in']} own / {ld['tokens_in']} inclusive",
+    )
+    by_tokens = json.loads(request(f"{base}/v1/runs/{trace}/agents?sort=tokens", key)[2])
+    order = [b["name"] for b in by_tokens["agents"] if b["parent"] == "main" and b["name"]]
+    check(
+        order.index("solo") < order.index("lead"),
+        f"sort=tokens uses own tokens: {order} (lead has more only with its sub-agent)",
+    )
+    check(
+        boxes["broken"]["status"] == "error"
+        and (boxes["broken"]["errors"], boxes["broken"]["error_events"]) == (1, 2),
+        "the failed agent is error: 1 failure (shared failure id), 2 error events",
+    )
+    pending = boxes["pending"]
+    check(
+        pending["span_id"] == missing
+        and pending["tokens_in"] == 700
+        and pending["status"] == "unknown",  # "running" while the run is open
+        "the orphan group is a box keyed by the missing parent (run ended: unknown)",
+    )
+    main = boxes["root"]
+    run = json.loads(request(f"{base}/v1/runs/{trace}?events_limit=1", key)[2])
+    check(
+        main["tokens_in"] == run["tokens_in"] == 8_700
+        and (run["tokens_cache_read"], run["tokens_cache_write"]) == (4_600, 600),
+        "main = run totals, orphan included; run cache totals 4,600 / 600",
+    )
+    for b in view["agents"]:
+        if b["tokens_new_input"] is not None:
+            parts = b["tokens_new_input"] + (b["tokens_cache_read"] or 0)
+            parts += b["tokens_cache_write"] or 0
+            check(
+                parts == b["tokens_in"] and not b["cache_counts_exceed_input"],
+                f"{b['id'][:20]}: new input + cache read + cache write == tokens_in",
+            )
+
+    status, headers, page = request(f"{base}/ui/runs/{trace}/agents", headers={"Cookie": cookie})
+    check(status == 200 and b"most own tokens" in page, "GET /ui/runs/{id}/agents signed in")
+    _check_headers("/ui/runs/{id}/agents", headers)
+    path = f"/ui/runs/{trace}?span={failed['span_id']}"
+    status, headers, page = request(base + path, headers={"Cookie": cookie})
+    check(
+        status == 200 and b'class="focus t-agent s-error' in page,
+        "the failed agent's subtree page has the error status class",
+    )
+    _check_headers("/ui/runs/{id}?span=", headers)
+
+    big = secrets.token_hex(16)
+    many = [
+        {
+            "trace_id": big,
+            "span_id": f"{i + 1:016x}",
+            "name": f"s{i}",
+            "start_time_ns": 1,
+            "end_time_ns": 2,
+            "attributes": {"agentflight.kind": "run" if i == 0 else "tool"},
+        }
+        for i in range(AGENT_VIEW_CAP + 1)
+    ]
+    status = request(f"{base}/v1/spans", key, json.dumps({"spans": many}).encode(), JSON)[0]
+    check(status == 202, f"a run over the cap ingested ({status})")
+    status, _, body = request(f"{base}/v1/runs/{big}/agents", key)
+    check(
+        status == 413 and b"AGENTFLIGHT_MAX_AGENT_VIEW_SPANS" in body,
+        f"GET /v1/runs/{{id}}/agents over the cap: {status}",
+    )
+    status, _, page = request(f"{base}/ui/runs/{big}/agents", headers={"Cookie": cookie})
+    check(
+        status == 413 and b"too large for the agents view" in page,
+        f"Agents tab over the cap: {status}",
+    )
 
 
 def _version(text: str) -> tuple[int, ...]:

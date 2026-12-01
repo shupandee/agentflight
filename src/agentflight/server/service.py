@@ -28,6 +28,7 @@ from agentflight import attributes as A
 from agentflight import diff, jsonsafe, redaction
 from agentflight.server.models import Event, Run
 from agentflight.server.schemas import EventOut, RunDetail, RunSummary, SpanEventIn, SpanIn
+from agentflight.usage import count as usage_count
 
 # Stored run status from the root span's status. A root span that ended without setting a
 # status is "unknown" (not "ok"): nothing reported success.
@@ -62,6 +63,11 @@ def _as_int(value: Any) -> int | None:
         return None
 
 
+def _as_count(value: Any) -> int | None:
+    """A token sub-count: a non-negative integer (not bool, float or string), else None."""
+    return usage_count(value)
+
+
 def _as_float(value: Any) -> float | None:
     if value is None or isinstance(value, bool):
         return None
@@ -94,6 +100,10 @@ def extract_columns(kind: str, attributes: dict[str, Any]) -> dict[str, Any]:
         "tool_name": _as_str(attributes.get(A.TOOL_NAME)) if kind == A.TOOL else None,
         "tokens_in": _as_int(attributes.get(A.LLM_TOKENS_IN)) if is_llm else None,
         "tokens_out": _as_int(attributes.get(A.LLM_TOKENS_OUT)) if is_llm else None,
+        "tokens_cache_read": _as_count(attributes.get(A.LLM_CACHE_READ_TOKENS)) if is_llm else None,
+        "tokens_cache_write": (
+            _as_count(attributes.get(A.LLM_CACHE_WRITE_TOKENS)) if is_llm else None
+        ),
         "cost_usd": _as_float(attributes.get(A.LLM_COST_USD)) if is_llm else None,
         "failure_id": _as_str(attributes.get(A.FAILURE_ID)),
     }
@@ -117,6 +127,8 @@ def recompute_totals(session: Session, run_ids: list[str]) -> None:
         func.coalesce(func.sum(Event.tokens_in), 0),
         func.coalesce(func.sum(Event.tokens_out), 0),
         func.sum(Event.cost_usd),
+        func.sum(Event.tokens_cache_read),
+        func.sum(Event.tokens_cache_write),
     ).group_by(Event.run_id)
     for chunk in _chunks(run_ids):
         found = {row[0]: row[1:] for row in session.execute(totals.where(Event.run_id.in_(chunk)))}
@@ -137,6 +149,11 @@ def recompute_totals(session: Session, run_ids: list[str]) -> None:
             ) = counts
             cost = values[7] if values else None
             run.cost_usd = None if cost is None else float(cost)
+            # NULL (not 0) when no event of the run reported a cache sub-count.
+            cache_read = values[8] if values else None
+            cache_write = values[9] if values else None
+            run.tokens_cache_read = None if cache_read is None else int(cache_read)
+            run.tokens_cache_write = None if cache_write is None else int(cache_write)
 
 
 def ingest_spans(
@@ -357,6 +374,8 @@ def summarize(run: Run, abandoned_before_ns: int | None = None) -> RunSummary:
         error_events=run.error_events,
         tokens_in=run.tokens_in,
         tokens_out=run.tokens_out,
+        tokens_cache_read=run.tokens_cache_read,
+        tokens_cache_write=run.tokens_cache_write,
         cost_usd=run.cost_usd,
         dropped_spans=run.dropped_spans or 0,
         parent_run_id=run.parent_run_id,
@@ -507,7 +526,9 @@ def child_runs(
     return [summarize(r, abandoned_before_ns) for r in session.scalars(query)]
 
 
-def span_tree_order(session: Session, run_id: str) -> list[tuple[str, int]]:
+def span_tree_order(
+    session: Session, run_id: str, root: str | None = None
+) -> list[tuple[str, int]]:
     """Every span of a run as ``(span_id, depth)`` in tree order (depth-first, siblings by
     start time).
 
@@ -515,6 +536,9 @@ def span_tree_order(session: Session, run_id: str) -> list[tuple[str, int]]:
     loading every event. Spans whose parent isn't in the run (not received yet, or from
     another service) start their own subtree at depth 0, as do spans caught in a parent
     cycle.
+
+    With ``root``, only that span's subtree (depth 0 is ``root``). ``root`` may also be a
+    parent span id that isn't stored (yet): then the spans waiting for it, at depth 0.
     """
     rows = session.execute(
         select(Event.span_id, Event.parent_span_id)
@@ -523,9 +547,12 @@ def span_tree_order(session: Session, run_id: str) -> list[tuple[str, int]]:
     ).all()
     ids = {span_id for span_id, _ in rows}
     children: dict[str | None, list[str]] = {}
+    waiting: dict[str, list[str]] = {}  # missing parent -> spans that name it
     for span_id, parent in rows:
         key = parent if parent in ids and parent != span_id else None
         children.setdefault(key, []).append(span_id)
+        if parent is not None and parent not in ids:
+            waiting.setdefault(parent, []).append(span_id)
     order: list[tuple[str, int]] = []
     seen: set[str] = set()
 
@@ -539,6 +566,9 @@ def span_tree_order(session: Session, run_id: str) -> list[tuple[str, int]]:
             order.append((span_id, depth))
             stack.extend((c, depth + 1) for c in reversed(children.get(span_id, [])))
 
+    if root is not None:
+        walk([root] if root in ids else waiting.get(root, []))
+        return order
     walk(children.get(None, []))
     if len(seen) < len(rows):  # cycles: nothing in them is reachable from a root
         walk([span_id for span_id, _ in rows if span_id not in seen])
@@ -552,12 +582,16 @@ def get_run_tree_page(
     offset: int,
     limit: int,
     abandoned_before_ns: int | None = None,
-) -> tuple[RunDetail, list[int]] | None:
-    """A page of a run's events in tree order, without payloads, and each one's depth."""
+    root: str | None = None,
+) -> tuple[RunDetail, list[int], int] | None:
+    """A page of a run's events in tree order, without payloads, each one's depth, and how
+    many events the (sub)tree has. ``root`` limits it to one span's subtree (see
+    :func:`span_tree_order`)."""
     run = session.get(Run, run_id)
     if run is None:
         return None
-    page = span_tree_order(session, run_id)[offset : offset + limit]
+    order = span_tree_order(session, run_id, root)
+    page = order[offset : offset + limit]
     wanted = [span_id for span_id, _ in page]
     loaded = {
         e.span_id: e
@@ -573,7 +607,7 @@ def get_run_tree_page(
         events_offset=offset,
         events_limit=limit,
     )
-    return detail, [depth for span_id, depth in page if span_id in loaded]
+    return detail, [depth for span_id, depth in page if span_id in loaded], len(order)
 
 
 def get_event(session: Session, run_id: str, span_id: str) -> EventOut | None:

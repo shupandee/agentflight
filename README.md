@@ -140,6 +140,17 @@ The server includes a read-only viewer at `/ui`:
   page, which is cheap next to loading the events themselves.) A sub-agent run links to
   the run that started it; a parent lists its sub-agent runs and marks the span each one
   started from (see [Sub-agent runs](#sub-agent-runs)).
+- **Agents tab** (`/ui/runs/{id}/agents`, 0.5.0; on every run page, also for runs
+  without agents): one box per agent (lead agent, workers, sub-agents) in a tree, each
+  with its task, model, status, tokens (with new input vs. cached input), LLM and tool
+  calls and failures rolled up over everything below it, plus its **own** tokens (without
+  its sub-agents) and its own share of the run's tokens; a summary line (who failed, who
+  used the most own tokens), sort by start, own tokens or errors, and "show all nodes".
+  Clicking a box opens the run timeline for just that agent's subtree
+  (`/ui/runs/{id}?span=<span_id>`) with its prompt and final output at the top, in a card
+  coloured like its box (red for a failed agent). A run with no agents (any run recorded
+  before 0.5.0) says "No agents recorded in this run", keeps the `main` box with the
+  run's totals, and links "show all nodes" when it has node spans. See [Agents](#agents).
 - **Compare:** `/ui/diff?base=…&head=…` shows two runs side by side: matched spans as a
   tree with what changed in each, spans added or removed, run-level changes, and a panel
   with a span pair's values and text diffs. Values that couldn't be compared (redacted or
@@ -158,6 +169,10 @@ The server includes a read-only viewer at `/ui`:
 ![A parent run listing its sub-agent runs, each marked on the span that started it](https://raw.githubusercontent.com/shupandee/agentflight/main/docs/screenshots/sub-agent-parent.png)
 
 ![A sub-agent run whose parent was never recorded](https://raw.githubusercontent.com/shupandee/agentflight/main/docs/screenshots/sub-agent-missing-parent.png)
+
+![Agents tab: ten agents with nested sub-agents, a failed agent, a running group and a linked child run](https://raw.githubusercontent.com/shupandee/agentflight/main/docs/screenshots/agents-view.png)
+
+![One agent's subtree: its prompt, error and timeline](https://raw.githubusercontent.com/shupandee/agentflight/main/docs/screenshots/agents-view-subtree.png)
 
 ![A fork run, linked to its source run, with cached, overridden and live steps](https://raw.githubusercontent.com/shupandee/agentflight/main/docs/screenshots/fork-run.png)
 
@@ -205,6 +220,133 @@ agentflight.flush()  # before exit, so batched spans are sent
 - `@agentflight.tool` works on sync and async functions; `@agentflight.tool(name="...")`
   overrides the name.
 - If the server is unreachable, export fails with a logged warning; your agent keeps running.
+
+### Cached input tokens
+
+**`tokens_in` is always the total input, cached tokens included.**
+`cache_read_tokens` (input read from the provider's prompt cache) and
+`cache_write_tokens` (input written to it) are sub-counts of it, so new (uncached) input is
+`tokens_in - cache_read_tokens - cache_write_tokens`, which the viewer shows as "new
+input". Providers count differently, and the SDK normalizes both conventions:
+
+| Provider usage | `tokens_in` recorded | `cache_read_tokens` | `cache_write_tokens` |
+| --- | --- | --- | --- |
+| Anthropic (`input_tokens` excludes cache) | `input_tokens + cache_read_input_tokens + cache_creation_input_tokens` | `cache_read_input_tokens` | `cache_creation_input_tokens` |
+| OpenAI Chat Completions (`prompt_tokens` includes cache) | `prompt_tokens` | `prompt_tokens_details.cached_tokens` | not reported |
+| OpenAI Responses (`input_tokens` includes cache) | `input_tokens` | `input_tokens_details.cached_tokens` | not reported |
+| LangChain `usage_metadata` (`input_tokens` includes cache) | `input_tokens` | `input_token_details.cache_read` | `input_token_details.cache_creation` |
+
+```python
+call.record(resp, usage=resp.usage)  # any of the shapes above, read for you
+# or by hand: tokens_in is the total; say so if yours isn't
+call.record(text, tokens_in=1200, cache_read_tokens=1000, cache_write_tokens=100)
+call.record(
+    text, tokens_in=100, cache_read_tokens=1000, cache_write_tokens=100, input_includes_cache=False
+)  # Anthropic-style: recorded as tokens_in=1200
+```
+
+- `agentflight.normalize_usage(usage)` returns the same `Usage` (`tokens_in`,
+  `tokens_out`, `cache_read_tokens`, `cache_write_tokens`) for your own code. It never
+  raises; an unknown shape gives all `None`.
+- Only non-negative integers are recorded. Anything else (negative, a float, a string,
+  `True`) is ignored with a warning, never turned into 0. Not reported means not recorded
+  (`null` in the API), not 0.
+- Clients posting to `/v1/spans` set `agentflight.llm.cache_read_tokens` /
+  `agentflight.llm.cache_write_tokens` with the same meaning. The server applies the same
+  rule and stores them in `tokens_cache_read` / `tokens_cache_write` on the event and the
+  run (summed; `null` when no call reported them).
+- If the sub-counts add up to more than `tokens_in` (a client that sent new input as
+  `tokens_in`), new input shows as 0 and is flagged "cache counts exceed input" instead of
+  going negative.
+- Cost is still only what you pass (`cost_usd`); cached tokens don't change it.
+- **OTLP:** `gen_ai.usage.*` cache counts (such as `gen_ai.usage.cache_read_input_tokens`)
+  are **not mapped in 0.5.0**: they are kept as attributes, and the cached fields stay
+  `null` for OTLP sources. `tokens_in` is `gen_ai.usage.input_tokens` (or
+  `prompt_tokens`) **stored as reported**, not normalized: if the instrumentation's input
+  count excludes cached tokens (as Anthropic's API does), so does `tokens_in`. Spans
+  that carry `agentflight.llm.*` attributes are read as on `/v1/spans`.
+- **Migration `0006`** adds the columns and backfills them from stored attributes in
+  batches of 5,000 events (one transaction each): on one machine, 1,000,000 events took
+  11 s on SQLite and 30 s on Postgres 17, with concurrent reads and writes interleaving
+  ([measurements](docs/benchmarks/migration-0006-backfill-2026-11-30.md)). Downgrading it
+  (`AGENTFLIGHT_DATABASE_URL=... alembic downgrade 0005` from a checkout) drops the
+  columns; **on SQLite that rebuilds both tables** (`events` and `runs`), about 29 s per
+  1,000,000 events on the same machine.
+  On Postgres it is instant.
+
+### Agents
+
+A run often has several agents: a lead agent that launches workers or sub-agents through
+a tool call, and they launch more. Mark each agent's span and the viewer's
+[Agents tab](#viewer) and `GET /v1/runs/{id}/agents` give each one a box with its own
+roll-up:
+
+```python
+with agentflight.run("refactor-auth"):
+    with agentflight.agent("lead", task="Refactor auth", model="claude-sonnet-4") as lead:
+        lead.input = prompt
+        with agentflight.llm_call(...):
+            ...
+        with tool_span("Task"):  # the launching tool call (your @agentflight.tool)
+            with agentflight.agent("test-runner", task="Run the auth tests") as worker:
+                worker.input = worker_prompt
+                ...
+                worker.output = report
+```
+
+`agentflight.agent(name, *, task=None, model=None, launch_span_id=None, input=None)` is a
+`node` span named `agent:<name>`. Everything recorded inside belongs to it; an exception
+marks it `error` and propagates. The prompt and final report are `input` / `output`
+(through your `redact` hook and `max_attr_chars`). A client that posts spans itself sets
+the same attributes on a `node` span:
+
+| Attribute | Required | Type | Meaning |
+| --- | --- | --- | --- |
+| `agentflight.kind` | yes | `"node"` | An agent is a node span |
+| `agentflight.agent.name` | **yes** (the marker) | string | Agent name (`Explore`, `test-runner`). A node with it is an agent |
+| `agentflight.agent.task` | no | string | Short human title of what it was asked to do |
+| `agentflight.agent.model` | no | string | Model it ran on. If unset, the model of its own first LLM call is shown, marked "(inferred)" |
+| `agentflight.agent.launch_span_id` | no | 16 hex characters | Span id of the tool call or step that launched it, when the agent span isn't under that span |
+| `agentflight.node.input` | no | JSON string | Prompt / assignment |
+| `agentflight.node.output` | no | JSON string | Final output / report |
+| `agentflight.node.name` | no | string | As for any node (the SDK sets it to the agent name) |
+
+**Which agent is whose parent.** An agent's parent agent is the nearest agent above it in
+the span tree; if there is none, the nearest agent at or above the span named by its
+`launch_span_id`; otherwise the run itself (`main`). So both shapes work: agent spans
+nested under the launching tool call, or agent spans posted under the run's root span with
+`launch_span_id` pointing at the launcher. A `launch_span_id` that names no stored span,
+the agent itself, or a loop is ignored (the agent goes under `main`).
+
+**Roll-ups** are computed when the view is read: each span belongs to its nearest agent
+ancestor (else `main`). A box's totals (`tokens_in`, `llm_calls`, ... at the top level
+of each box in the API) include everything below it, sub-agents included, and `main`
+equals the run's totals. Its **own** totals (`own` in the API) are its spans without its
+sub-agents' subtrees (a lead agent's own LLM calls, not its workers'), so the own totals
+of all boxes add up to the run's. `share` and `own_share` are the box's inclusive and own
+tokens (in + out) as a fraction of the run's. The "most own tokens" headline and
+`sort=tokens` use own tokens, so a parent doesn't outrank its workers just by including
+them. Spans whose parent span hasn't been received
+(yet) aren't dropped: they are grouped by the missing parent id as a "running" box
+("node not received yet") under `main` and counted in its totals; when the parent arrives
+they move to its agent. Linked [sub-agent runs](#sub-agent-runs) appear as separate boxes
+under the agent whose span started them, with their own totals, not added to the parent
+run's.
+
+- Plain nodes (LangGraph steps) aren't boxes unless "show all nodes" (`all_nodes=true`)
+  is on; their spans count toward their agent either way.
+- A node whose `agentflight.agent.name` was removed by [server-side
+  redaction](#server-side-redaction-opt-in) (listed in `agentflight.redacted`) is still an
+  agent, shown as "[redacted]". `agentflight.agent.*` keys are not protected, so a policy
+  can mask or drop them; span names (`agent:<name>`) are structural and never redacted.
+- Nothing depends on the launching tool's name (`Agent`, `Task` or anything else): the
+  hierarchy comes from the span tree and `launch_span_id`; the name is only shown as
+  "launched from tool:<name>".
+- The view reads every span's columns (no payloads) for a run of up to
+  `AGENTFLIGHT_MAX_AGENT_VIEW_SPANS` spans (default `50000`); above that the API answers
+  `413` and the page says why and links to the timeline. One machine: 10,000 spans took
+  65 ms (SQLite) / 45 ms (Postgres 17) median, 50,000 spans 340 / 283 ms
+  ([measurements](docs/benchmarks/agents-view-2026-11-30.md), `scripts/bench_agents.py`).
 
 ### Sub-agent runs
 
@@ -268,7 +410,9 @@ with agentflight.run("support-agent"):
 
 - Each `chat.completions.create` call is an `llm` span with the model, messages, request
   params (`tools`, `temperature`, ...), the full response (tool calls included) and
-  `tokens_in`/`tokens_out` from `response.usage`.
+  `tokens_in`/`tokens_out` from `response.usage`, and `cache_read_tokens` from
+  `usage.prompt_tokens_details.cached_tokens` (`tokens_in` stays `prompt_tokens`, which
+  already includes them; see [Cached input tokens](#cached-input-tokens)).
 - Works with `OpenAI` and `AsyncOpenAI`, and with any client that has the same
   `client.chat.completions.create(model=..., messages=...)` shape. `openai` itself is never
   imported by AgentFlight.
@@ -302,6 +446,13 @@ print(handler.run_id)
 - Chat model and LLM calls inside nodes are `llm` spans (messages, params, response, token
   usage from `usage_metadata` or `token_usage`). LangChain tools are `tool` spans. So
   `create_react_agent`-style graphs record without any SDK calls in your code.
+- Model usage records cached input from `usage_metadata.input_token_details`
+  (`cache_read`, `cache_creation`) as `cache_read_tokens` / `cache_write_tokens`.
+- **Agents:** `AgentFlightCallbackHandler(agent_nodes={"researcher", "writer"})` (or a
+  function `(node_name, metadata) -> bool`) marks those nodes as [agents](#agents), with
+  `agentflight.agent.task` / `agentflight.agent.model` from the node's metadata keys of
+  the same names, else the model of the node's first model call. Other nodes aren't
+  agents (the default marks none), so graphs with many steps don't flood the Agents tab.
 - LangChain's own runnables inside a node (prompts, sequences, routers) aren't recorded.
   Their children attach to the nearest recorded span.
 - Errors are recorded where they happen and share one failure id up the graph. LangGraph
@@ -379,7 +530,7 @@ the SDK:
 | --- | --- |
 | Span without a parent | Closes the run: its name is the run name, its status the run status (`unset` counts as `ok`, OpenTelemetry's convention). Until it arrives the run is `running`. |
 | Span without a parent that has an `agentflight.run.parent_run_id` attribute (explicit), or else span links into exactly one other trace (inferred; `AGENTFLIGHT_OTLP_INFER_PARENT_FROM_LINKS=false` turns this off) | The run is a [sub-agent run](#sub-agent-runs) of that run |
-| `gen_ai.operation.name` `chat`, `text_completion`, `generate_content` or `embeddings` (or a `gen_ai.request.model` / `gen_ai.system` / `gen_ai.provider.name` without an operation) | An `llm` event: model from `gen_ai.response.model`, else `gen_ai.request.model`; tokens from `gen_ai.usage.input_tokens` / `output_tokens` (or the older `prompt_tokens` / `completion_tokens`). These count in the run's call and token totals and the `model` filter. |
+| `gen_ai.operation.name` `chat`, `text_completion`, `generate_content` or `embeddings` (or a `gen_ai.request.model` / `gen_ai.system` / `gen_ai.provider.name` without an operation) | An `llm` event: model from `gen_ai.response.model`, else `gen_ai.request.model`; tokens from `gen_ai.usage.input_tokens` / `output_tokens` (or the older `prompt_tokens` / `completion_tokens`), stored as reported. `gen_ai.usage` cache counts are not mapped in 0.5.0 (kept as attributes; the cached-token fields stay `null`). These count in the run's call and token totals and the `model` filter. |
 | `gen_ai.operation.name` `execute_tool` (or a `gen_ai.tool.name` without an operation) | A `tool` event named by `gen_ai.tool.name` (the `tool` filter) |
 | Any other span | A `span` event |
 | Resource `service.name`, `service.namespace`, `service.version`, `deployment.environment(.name)` | Run metadata of the root span (the `meta=` filter) |
@@ -922,8 +1073,8 @@ agentflight.configure(
   event). Both are plain strings, so a hook that should scrub them has to handle `str`
   values; `redact_fields(...)` only masks dict entries. Both are capped at
   `max_attr_chars`, and a cut message is listed in `agentflight.truncated`.
-- **Names are not redacted.** Run, tool and model names are stored as given, because
-  replay matches steps by them. Don't put personal data or secrets in run names (or tool
+- **Names are not redacted.** Run, tool, model and span names (including
+  `agent:<name>`) are stored as given, because replay matches steps by them. Don't put personal data or secrets in run names (or tool
   names); put them in metadata or arguments, where the hook applies. This holds for
   server-side redaction too.
 
@@ -987,7 +1138,10 @@ AGENTFLIGHT_REDACTION_FILE=/etc/agentflight/redaction.toml agentflight-server se
   reads: `agentflight.kind`, run, tool, model, node, decision and state names
   (`agentflight.tool.name`, `agentflight.llm.model`...), token counts, cost, error type,
   failure ids, parent run ids, `agentflight.truncated`, `agentflight.replay.*`. Globs skip
-  them, and naming one exactly in `attributes` is a startup error.
+  them, and naming one exactly in `attributes` is a startup error. Token counts include
+  `agentflight.llm.cache_read_tokens` / `cache_write_tokens` (0.5.0). Agent attributes
+  (`agentflight.agent.*`) are **not** protected: a policy can mask or drop an agent's
+  task, model or name, and a node whose name was redacted stays an agent.
 - **What was redacted is recorded.** The server writes `agentflight.redacted` on the span:
   `{key: {"rules": [...], "count": n}}` (with `"dropped": true` for dropped attributes,
   keys such as `status_message` and `events[0].exception.message` for those parts). The API
@@ -1459,6 +1613,7 @@ should ignore fields they don't know); a breaking change would mean `/v2`, serve
 | `GET` | `/v1/runs` | read | List runs, newest first, with token/cost/error totals. Paging: `limit` (1-500, default 50), `offset`. Filters (all must match): `status` (`running`, `ok`, `error`, `unknown`, `abandoned`), `name` (case-insensitive substring), `since_ns`/`until_ns` (run start, Unix ns), `has_errors`, `model`, `tool` (exact), `meta=key:value` (string metadata values, exact; up to 5), `parent_run_id` (the runs that run started), `has_parent` (`true`: only sub-agent runs, `false`: only top-level runs) |
 | `GET` | `/v1/runs/{run_id}` | read | One run with its events ordered by start time. Every event with payloads by default (what replay uses). `events_limit` (1-1000) and `events_offset` page the events; `payloads=false` leaves recorded payloads (messages, outputs, args, stack traces) out and lists them in each event's `omitted` |
 | `GET` | `/v1/runs/{run_id}/events/{span_id}` | read | One event with all of its payloads |
+| `GET` | `/v1/runs/{run_id}/agents` | read | The run's [agents](#agents) as a tree with roll-ups (`agents`: boxes of type `root`, `agent`, `node`, `pending`, `run`, in tree order with `depth` and `parent`; inclusive totals at the top level of each box, own totals in `own`, `share` / `own_share` of the run's tokens). `all_nodes=true` adds plain nodes; `sort` (`start`, `tokens` = own tokens, `errors`) orders siblings. `404` for an unknown or malformed id, `413` above `AGENTFLIGHT_MAX_AGENT_VIEW_SPANS` |
 | `GET` | `/v1/runs/{base_id}/diff/{head_id}` | read | [Compare two runs](#comparing-runs) (`RunDiff.to_dict()`). `payload_diffs=false` skips text diffs. `404` for an unknown or malformed id, `413` over `AGENTFLIGHT_MAX_DIFF_SPANS`/`AGENTFLIGHT_MAX_DIFF_CHARS`, `429` with `Retry-After` when `AGENTFLIGHT_MAX_CONCURRENT_DIFFS` diffs are running, `503` if the diff worker died |
 | `GET` | `/v1/runs/{run_id}/export` | read | The run as an [AgentFlight bundle](#export) (`application/x-ndjson`, `Content-Disposition` filename `agentflight-<id>.afb.jsonl`). `with_children`, `with_replay_source` add linked runs; `apply_policy=true` applies the server's redaction policy to the exported copy (`400` without one); `gzip=true` gzips it. `404` for an unknown or malformed id; `413` if the linked runs are more than `AGENTFLIGHT_MAX_EXPORT_RUNS` |
 | `GET` | `/v1/export` | read | Every run `GET /v1/runs` would list with the same filters, as one bundle; same options as above. `413` before streaming when more than `AGENTFLIGHT_MAX_EXPORT_RUNS` runs (linked runs included) would be exported |
@@ -1551,6 +1706,10 @@ docker compose down --volumes
 - **0.4.1:** `AGENTFLIGHT_ADMIN_API_KEY` for the server (client and server on one
   machine), `AGENTFLIGHT_PARENT_RUN`, run-at-login recipes. Deferred to 0.5.0: separate
   cached-read and cache-write token counts, so `tokens_in` isn't read as new input or cost.
+- **0.5.0:** the Agents tab and `GET /v1/runs/{id}/agents` (`agentflight.agent()`,
+  LangGraph `agent_nodes`), cached-read / cache-write token counts
+  (`tokens_in` stays the total input; migration `0006`). Deferred to 0.5.1: an agents
+  summary in `/ui/diff`; `gen_ai.usage.cache_*` from OTLP.
 - **Next:** shape-validate `agentflight.replay.*`
   attributes at ingest (ids and bounded values only), so they can't carry free text past
   redaction. Deferred: a client-side `agentflight export|import --endpoint`, a demo,

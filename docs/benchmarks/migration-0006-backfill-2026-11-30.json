@@ -1,0 +1,119 @@
+{
+ "note": "one machine; scripts/bench_migration_0006.py --downgrade",
+ "sqlite": {
+  "dialect": "sqlite",
+  "server_version": "3.46.1",
+  "sqlite_library": "3.46.1",
+  "events": 1000000,
+  "runs": 2000,
+  "llm_events_with_cache_keys": 339691,
+  "db_bytes_before": 1658011648,
+  "seed_s": 29.5,
+  "event_batch_size": 5000,
+  "run_batch_size": 500,
+  "upgrade_total_s": 10.99,
+  "backfill_window_s": 10.93,
+  "event_batches": {
+   "count": 200,
+   "median_ms": 47.8,
+   "p95_ms": 70.5,
+   "p99_ms": 96.1,
+   "max_ms": 121.3,
+   "sum_s": 10.08
+  },
+  "run_batches": {
+   "count": 5,
+   "median_ms": 171.5,
+   "p95_ms": 177.6,
+   "p99_ms": 177.6,
+   "max_ms": 188.4,
+   "sum_s": 0.71
+  },
+  "events_filled": 339691,
+  "runs_with_totals": 2000,
+  "writer_during_backfill": {
+   "count": 163,
+   "median_ms": 1.72,
+   "p95_ms": 36.18,
+   "p99_ms": 180.07,
+   "max_ms": 745.32,
+   "sum_s": 2.77,
+   "errors": []
+  },
+  "reader_during_backfill": {
+   "count": 215,
+   "median_ms": 0.26,
+   "p95_ms": 0.37,
+   "p99_ms": 0.79,
+   "max_ms": 1.23,
+   "sum_s": 0.06,
+   "errors": []
+  },
+  "probe_interval_ms": 50,
+  "downgrade_s": 28.84,
+  "migration_log": [
+   "0006 backfill: 200 event batches of 5000, 5 run batches of 500, 11.0 s"
+  ],
+  "python": "3.13.5",
+  "sqlalchemy": "2.1.9",
+  "machine": "x86_64, 8 CPUs"
+ },
+ "postgresql": {
+  "dialect": "postgresql",
+  "server_version": "17.12",
+  "sqlite_library": null,
+  "events": 1000000,
+  "runs": 2000,
+  "llm_events_with_cache_keys": 339691,
+  "db_bytes_before": 1643566771,
+  "seed_s": 34.0,
+  "event_batch_size": 5000,
+  "run_batch_size": 500,
+  "upgrade_total_s": 30.48,
+  "backfill_window_s": 30.33,
+  "event_batches": {
+   "count": 200,
+   "median_ms": 61.2,
+   "p95_ms": 452.3,
+   "p99_ms": 480.4,
+   "max_ms": 975.8,
+   "sum_s": 22.01
+  },
+  "run_batches": {
+   "count": 6,
+   "median_ms": 693.25,
+   "p95_ms": 724.2,
+   "p99_ms": 724.2,
+   "max_ms": 792.7,
+   "sum_s": 2.92
+  },
+  "events_filled": 339691,
+  "runs_with_totals": 2000,
+  "writer_during_backfill": {
+   "count": 548,
+   "median_ms": 3.88,
+   "p95_ms": 10.19,
+   "p99_ms": 29.37,
+   "max_ms": 61.47,
+   "sum_s": 2.82,
+   "errors": []
+  },
+  "reader_during_backfill": {
+   "count": 591,
+   "median_ms": 0.96,
+   "p95_ms": 2.01,
+   "p99_ms": 2.22,
+   "max_ms": 55.26,
+   "sum_s": 0.71,
+   "errors": []
+  },
+  "probe_interval_ms": 50,
+  "downgrade_s": 0.02,
+  "migration_log": [
+   "0006 backfill: 200 event batches of 5000, 6 run batches of 500, 30.5 s"
+  ],
+  "python": "3.13.5",
+  "sqlalchemy": "2.1.9",
+  "machine": "x86_64, 8 CPUs"
+ }
+}

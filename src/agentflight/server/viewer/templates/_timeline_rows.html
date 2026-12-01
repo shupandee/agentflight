@@ -21,6 +21,6 @@
 {% endfor %}
 {% if next_offset is not none %}
 <tr class="more" id="more-{{ next_offset }}">
-  <td colspan="5"><button type="button" hx-get="/ui/runs/{{ run.id }}/events?offset={{ next_offset }}" hx-target="#more-{{ next_offset }}" hx-swap="outerHTML">Load more events ({{ next_offset }} of {{ run.event_count | number }} shown)</button></td>
+  <td colspan="5"><button type="button" hx-get="/ui/runs/{{ run.id }}/events?{{ {'offset': next_offset, 'span': span} | qs }}" hx-target="#more-{{ next_offset }}" hx-swap="outerHTML">Load more events ({{ next_offset }} of {{ subtree_count | number }} shown)</button></td>
 </tr>
 {% endif %}

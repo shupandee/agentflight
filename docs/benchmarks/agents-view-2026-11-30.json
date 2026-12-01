@@ -1,0 +1,147 @@
+{
+ "note": "one machine; scripts/bench_agents.py (10k: 25 repeats, 50k: 10 repeats, 3 warm-ups); re-measured after own totals were added",
+ "sqlite-10k": {
+  "dialect": "sqlite",
+  "server_version": "3.46.1",
+  "spans": 10000,
+  "agents": 10,
+  "child_runs": 2,
+  "stored_chars": 16557073,
+  "main_equals_run_totals": {
+   "tokens_in": 96243852,
+   "tokens_cache_read": 81805773,
+   "llm_calls": 3151,
+   "tool_calls": 6338,
+   "errors": 14
+  },
+  "ingest_s": 0.9,
+  "repeats": 25,
+  "warmup": 3,
+  "agents_view": {
+   "median_ms": 64.6,
+   "p95_ms": 66.7,
+   "max_ms": 109.1
+  },
+  "agents_view_all_nodes": {
+   "median_ms": 71.4,
+   "p95_ms": 77.4,
+   "max_ms": 110.7
+  },
+  "span_tree_order_reference": {
+   "median_ms": 22.1,
+   "p95_ms": 24.8,
+   "max_ms": 61.3
+  },
+  "python": "3.13.5",
+  "sqlalchemy": "2.1.9",
+  "machine": "x86_64, 8 CPUs"
+ },
+ "pg-10k": {
+  "dialect": "postgresql",
+  "server_version": "17.12",
+  "spans": 10000,
+  "agents": 10,
+  "child_runs": 2,
+  "stored_chars": 16557073,
+  "main_equals_run_totals": {
+   "tokens_in": 96243852,
+   "tokens_cache_read": 81805773,
+   "llm_calls": 3151,
+   "tool_calls": 6338,
+   "errors": 14
+  },
+  "ingest_s": 1.4,
+  "repeats": 25,
+  "warmup": 3,
+  "agents_view": {
+   "median_ms": 45.3,
+   "p95_ms": 49.0,
+   "max_ms": 90.5
+  },
+  "agents_view_all_nodes": {
+   "median_ms": 56.0,
+   "p95_ms": 64.9,
+   "max_ms": 110.5
+  },
+  "span_tree_order_reference": {
+   "median_ms": 15.6,
+   "p95_ms": 16.2,
+   "max_ms": 56.5
+  },
+  "python": "3.13.5",
+  "sqlalchemy": "2.1.9",
+  "machine": "x86_64, 8 CPUs"
+ },
+ "sqlite-50k": {
+  "dialect": "sqlite",
+  "server_version": "3.46.1",
+  "spans": 50000,
+  "agents": 10,
+  "child_runs": 2,
+  "stored_chars": 82838213,
+  "main_equals_run_totals": {
+   "tokens_in": 479993363,
+   "tokens_cache_read": 407986843,
+   "llm_calls": 15786,
+   "tool_calls": 31703,
+   "errors": 57
+  },
+  "ingest_s": 5.8,
+  "repeats": 10,
+  "warmup": 3,
+  "agents_view": {
+   "median_ms": 339.5,
+   "p95_ms": 350.7,
+   "max_ms": 433.7
+  },
+  "agents_view_all_nodes": {
+   "median_ms": 398.9,
+   "p95_ms": 468.5,
+   "max_ms": 476.4
+  },
+  "span_tree_order_reference": {
+   "median_ms": 130.6,
+   "p95_ms": 194.1,
+   "max_ms": 206.4
+  },
+  "python": "3.13.5",
+  "sqlalchemy": "2.1.9",
+  "machine": "x86_64, 8 CPUs"
+ },
+ "pg-50k": {
+  "dialect": "postgresql",
+  "server_version": "17.12",
+  "spans": 50000,
+  "agents": 10,
+  "child_runs": 2,
+  "stored_chars": 82838213,
+  "main_equals_run_totals": {
+   "tokens_in": 479993363,
+   "tokens_cache_read": 407986843,
+   "llm_calls": 15786,
+   "tool_calls": 31703,
+   "errors": 57
+  },
+  "ingest_s": 39.6,
+  "repeats": 10,
+  "warmup": 3,
+  "agents_view": {
+   "median_ms": 282.5,
+   "p95_ms": 309.7,
+   "max_ms": 336.8
+  },
+  "agents_view_all_nodes": {
+   "median_ms": 335.3,
+   "p95_ms": 403.0,
+   "max_ms": 414.6
+  },
+  "span_tree_order_reference": {
+   "median_ms": 104.6,
+   "p95_ms": 170.3,
+   "max_ms": 175.3
+  },
+  "python": "3.13.5",
+  "sqlalchemy": "2.1.9",
+  "machine": "x86_64, 8 CPUs"
+ }
+}

@@ -378,6 +378,35 @@ def test_agentflight_attributes_take_precedence(api: TestClient) -> None:
     assert call["attributes"]["gen_ai.usage.input_tokens"] == 999  # kept, not used
 
 
+def test_genai_cache_counts_are_not_mapped_and_input_is_stored_as_reported(
+    api: TestClient,
+) -> None:
+    """0.5.0: gen_ai.usage cache attributes are kept but not mapped; tokens_in is
+    gen_ai.usage.input_tokens exactly as the instrumentation reported it."""
+
+    def build(tracer: Any) -> None:
+        with tracer.start_as_current_span("chat claude") as s:
+            s.set_attributes(
+                {
+                    "gen_ai.operation.name": "chat",
+                    "gen_ai.request.model": "claude-sonnet",
+                    "gen_ai.usage.input_tokens": 100,
+                    "gen_ai.usage.output_tokens": 5,
+                    "gen_ai.usage.cache_read_input_tokens": 900,
+                    "gen_ai.usage.cache_creation_input_tokens": 50,
+                }
+            )
+
+    spans = _record(build)
+    assert api.post("/v1/traces", content=_protobuf(spans), headers=PB).status_code == 200
+    run = api.get(f"/v1/runs/{_run_id(spans)}").json()
+    assert run["tokens_in"] == 100  # not 1,050: no cache added, no normalisation
+    assert run["tokens_cache_read"] is None and run["tokens_cache_write"] is None
+    attrs = run["events"][0]["attributes"]
+    assert attrs["gen_ai.usage.cache_read_input_tokens"] == 900  # kept as an attribute
+    assert "agentflight.llm.cache_read_tokens" not in attrs
+
+
 # Auth -------------------------------------------------------------------------------
 
 

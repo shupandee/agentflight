@@ -453,3 +453,88 @@ def test_run_diff_in_a_real_browser(server: str, browser: object) -> None:
 def parent_span(handle: object) -> str:
     """The run span id of a ``RunHandle``, as OTLP/JSON hex."""
     return format(handle.span.get_span_context().span_id, "016x")  # type: ignore[attr-defined]
+
+
+def test_agents_view_in_a_real_browser(server: str, browser: object) -> None:
+    """The agents view of a 10-agent run and an agent's subtree page, under the CSP."""
+    import secrets
+
+    from tests.agent_runs import ten_agent_run
+
+    run_id, child_id = secrets.token_hex(16), secrets.token_hex(16)
+    spans, ids = ten_agent_run(run_id, child_id)
+    full = {"Authorization": f"Bearer {FULL_KEY}"}
+    response = httpx.post(f"{server}/v1/spans", json={"spans": spans}, headers=full)
+    assert response.status_code == 202
+
+    shots = os.environ.get("AGENTFLIGHT_SCREENSHOT_DIR")
+    context = browser.new_context(viewport={"width": 1280, "height": 900})  # type: ignore[attr-defined]
+    page = context.new_page()
+    problems: list[str] = []
+    page.on(
+        "console",
+        lambda m: (
+            problems.append(m.text)
+            if m.type == "error" or "Content Security Policy" in m.text
+            else None
+        ),
+    )
+    page.on("pageerror", lambda e: problems.append(str(e)))
+    page.on("dialog", lambda d: (problems.append(f"dialog: {d.message}"), d.dismiss()))
+    page.goto(f"{server}/ui/login")
+    page.fill("#key", READ_KEY)
+    page.click("button[type=submit]")
+    page.wait_for_url(f"{server}/ui")
+
+    # The tab from the run page.
+    page.goto(f"{server}/ui/runs/{run_id}")
+    page.click("nav.tabs a:has-text('Agents')")
+    page.wait_for_url(f"{server}/ui/runs/{run_id}/agents")
+    boxes = page.locator("ul.atree div.abox")
+    sync_api.expect(boxes).to_have_count(13)  # main, 10 agents, 1 running group, 1 linked run
+    summary = page.inner_text("section.agents-summary")
+    assert "10 agents" in summary and "1 failed: test-runner" in summary
+    # Own tokens: the worker db-migrator outranks its parent implementer.
+    assert "most own tokens: db-migrator" in summary
+    assert page.locator("div.abox.s-error").count() == 1
+    border = "el => getComputedStyle(el).borderLeftColor"
+    error_border = page.locator("div.abox.s-error").evaluate(border)
+    ok_border = page.locator("div.abox.t-agent.s-ok").first.evaluate(border)
+    assert error_border != ok_border
+    assert page.locator("div.abox.t-pending").count() == 1
+    assert page.locator("div.abox.t-run").count() == 1
+    assert "new input" in page.inner_text("ul.atree")
+    assert page.locator("ul.atree script, ul.atree img").count() == 0  # escaped task text
+    # Connector lines are CSS, from /ui/static: the nested boxes are indented.
+    nested = page.locator("ul.atree li.ad2").first.bounding_box()
+    top = page.locator("ul.atree li.ad1").first.bounding_box()
+    assert nested is not None and top is not None
+    if shots:
+        page.screenshot(path=f"{shots}/agents-view-10-agents.png", full_page=True)
+
+    # A box opens the timeline filtered to that agent, with its prompt and output on top.
+    test_runner_bg = page.locator("div.abox.s-error").evaluate(
+        "el => getComputedStyle(el).backgroundColor"
+    )
+    page.click("div.abox.s-error a.aname")
+    page.wait_for_url(f"{server}/ui/runs/{run_id}?span={ids['test-runner']}")
+    focus = page.inner_text("section.focus")
+    # The header card is coloured like the failed agent's box: the error border.
+    card = page.locator("section.focus")
+    assert "s-error" in (card.get_attribute("class") or "").split()
+    assert card.evaluate(border) == error_border
+    assert test_runner_bg == card.evaluate("el => getComputedStyle(el).backgroundColor")
+    assert "test-runner" in focus and "prompt" in focus.lower() and "3 tests failed" in focus
+    rows = page.locator("table.events tbody tr[data-depth]")
+    assert rows.count() == 8  # the agent node, 2 llm calls and 5 tool calls
+    page.locator("table.events button.link", has_text="tool:Bash").first.click()
+    page.wait_for_selector("#detail article.event")
+    if shots:
+        page.screenshot(path=f"{shots}/agents-view-subtree.png", full_page=True)
+
+    # The running group's page.
+    page.goto(f"{server}/ui/runs/{run_id}?span={ids['missing']}")
+    assert "node not received yet" in page.inner_text("section.focus")
+
+    assert problems == []
+    context.close()
