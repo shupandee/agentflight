@@ -22,6 +22,8 @@ from sqlalchemy import (
     or_,
     select,
 )
+from sqlalchemy.dialects import postgresql, sqlite
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
 from agentflight import attributes as A
@@ -156,6 +158,32 @@ def recompute_totals(session: Session, run_ids: list[str]) -> None:
             run.tokens_cache_write = None if cache_write is None else int(cache_write)
 
 
+class IngestConflict(Exception):
+    """A batch kept colliding with concurrent writes of the same runs or spans, after
+    ``INGEST_ATTEMPTS`` tries. Nothing of the batch was stored; the request is retryable
+    (the HTTP layer answers ``503`` with ``Retry-After``)."""
+
+
+# Tries of one batch when it collides with a concurrent write (rolled back in between).
+INGEST_ATTEMPTS = 3
+# Postgres SQLSTATEs of a transaction that lost to a concurrent one and can be re-run:
+# deadlock_detected, serialization_failure.
+_RETRYABLE_SQLSTATES = frozenset({"40P01", "40001"})
+
+
+def is_retryable_conflict(exc: BaseException) -> bool:
+    """A write that collided with a concurrent one and is worth re-running: a unique key
+    another transaction inserted first, or a Postgres deadlock/serialization failure.
+    (SQLite's ``database is locked`` is not: the busy timeout has already waited.)"""
+    if isinstance(exc, IntegrityError):
+        return True
+    if isinstance(exc, OperationalError):
+        orig = getattr(exc, "orig", None)
+        code = getattr(orig, "sqlstate", None) or getattr(orig, "pgcode", None)
+        return code in _RETRYABLE_SQLSTATES
+    return False
+
+
 def ingest_spans(
     session: Session, spans: list[SpanIn], roots: Collection[tuple[str, str]] = ()
 ) -> list[str]:
@@ -168,16 +196,70 @@ def ingest_spans(
     its ``(trace_id, span_id)`` is in ``roots``: root spans from other OpenTelemetry
     senders, which keep their own kind. For those, an unset status means the run ended
     normally (``ok``), as in OpenTelemetry, rather than ``unknown``.
+
+    Safe against concurrent batches for the same new run or the same spans (several
+    senders, or exporters in several processes sharing a trace): the batch's runs are
+    created with insert-or-ignore and then locked (row locks on Postgres; on SQLite the
+    insert takes the database write lock), so the events of a run are read, written and
+    totalled by one batch at a time. A batch that still collides with a concurrent write is
+    rolled back and re-run, up to ``INGEST_ATTEMPTS`` times; then :class:`IngestConflict`.
     """
+    for attempt in range(1, INGEST_ATTEMPTS + 1):
+        try:
+            return _ingest_once(session, spans, roots)
+        except (IntegrityError, OperationalError) as exc:
+            session.rollback()  # the session is unusable until then; drops pending rows
+            if not is_retryable_conflict(exc):
+                raise
+            if attempt == INGEST_ATTEMPTS:
+                raise IngestConflict(
+                    f"the batch collided with concurrent writes {attempt} times"
+                ) from exc
+    raise AssertionError("unreachable")
+
+
+def _insert_missing_runs(session: Session, run_ids: list[str]) -> None:
+    """Create the runs that don't exist yet, ignoring ones a concurrent batch created
+    (``INSERT ... ON CONFLICT DO NOTHING``), in id order so concurrent batches take their
+    locks in the same order."""
+    dialect = session.get_bind().dialect.name
+    if dialect == "postgresql":
+        stmt: Any = postgresql.insert(Run).on_conflict_do_nothing(index_elements=[Run.id])
+    elif dialect == "sqlite":
+        stmt = sqlite.insert(Run).on_conflict_do_nothing(index_elements=[Run.id])
+    else:  # other databases: _ingest_once adds missing runs itself
+        return
+    for chunk in _chunks(run_ids):
+        rows = [{"id": run_id, "status": "running", "metadata_": {}} for run_id in chunk]
+        session.execute(stmt, rows)
+
+
+def _ingest_once(
+    session: Session, spans: list[SpanIn], roots: Collection[tuple[str, str]]
+) -> list[str]:
     run_ids = list(dict.fromkeys(s.trace_id for s in spans))
     span_ids = list(dict.fromkeys(s.span_id for s in spans))
+    locked = sorted(run_ids)
+    _insert_missing_runs(session, locked)
     runs: dict[str, Run] = {}
-    for chunk in _chunks(run_ids):
-        runs.update((r.id, r) for r in session.scalars(select(Run).where(Run.id.in_(chunk))))
+    for chunk in _chunks(locked):
+        run_query = (
+            select(Run)
+            .where(Run.id.in_(chunk))
+            .order_by(Run.id)
+            .with_for_update()  # no-op on SQLite, which already holds the write lock
+            .execution_options(populate_existing=True)
+        )
+        runs.update((r.id, r) for r in session.scalars(run_query))
+    # Read after the runs are locked: a concurrent batch for these runs has committed.
     events: dict[tuple[str, str], Event] = {}
     for run_chunk in _chunks(run_ids):
         for span_chunk in _chunks(span_ids):
-            query = select(Event).where(Event.run_id.in_(run_chunk), Event.span_id.in_(span_chunk))
+            query = (
+                select(Event)
+                .where(Event.run_id.in_(run_chunk), Event.span_id.in_(span_chunk))
+                .execution_options(populate_existing=True)
+            )
             events.update(((e.span_id, e.run_id), e) for e in session.scalars(query))
 
     now = time.time_ns()

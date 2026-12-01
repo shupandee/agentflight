@@ -540,6 +540,9 @@ Spans that carry `agentflight.*` attributes (the SDK's own spans, sent through a
 exporter or a Collector) are read exactly as on `POST /v1/spans`; `gen_ai.*` attributes are
 not applied to them. Re-sending a batch is idempotent (spans are upserted by span id and
 totals recomputed in SQL), so exporter and Collector retries can't double-count.
+Exporters in several processes sending the same trace at once are fine too: batches for
+the same run take turns (on Postgres a row lock on the run, on SQLite the write lock), so
+every span is stored and the totals count each one once.
 
 **Responses** follow the OTLP/HTTP spec, encoded like the request (protobuf or JSON):
 
@@ -550,7 +553,7 @@ totals recomputed in SQL), so exporter and Collector retries can't double-count.
 | `401` / `403` | Missing or wrong key / a key without `ingest` | no |
 | `413` | Body over `AGENTFLIGHT_MAX_BODY_BYTES`, compressed **or decompressed** (decompression stops at the cap, so a gzip bomb can't use more memory than that), or more than `AGENTFLIGHT_MAX_SPANS_PER_BATCH` spans | no |
 | `415` | Another `Content-Type`, or a `Content-Encoding` other than `gzip` / `identity` | no |
-| `503` | The database is unavailable, or SQLite is locked by another write (with `Retry-After`) | yes |
+| `503` | The database is unavailable, SQLite is locked by another write, or a batch kept colliding with concurrent writes of the same run and was rolled back (with `Retry-After`) | yes |
 
 Errors carry a `google.rpc.Status` body. The server never answers `429` (it has no rate
 limit). Unlike the SDK's exporter, stock OTLP exporters don't split a batch on `413`; the
@@ -1582,8 +1585,9 @@ report comes back as JSON: `200` when every run is stored, `409` when some run i
   **import very large runs into SQLite with the server stopped**, or use Postgres.
   `--atomic` holds the lock for the whole bundle.
 - **A write that waits out SQLite's busy timeout gets `503` with `Retry-After`** (not
-  `500`), on ingest and every other endpoint, so the SDK keeps the spans to retry (or
-  spools them) and OTLP exporters retry.
+  `500`), on ingest and every other endpoint, so OTLP exporters retry and the SDK spools
+  the spans when it has a spool (without one it drops them, see
+  [What the SDK does with a `503`](#what-the-sdk-does-with-a-503)).
 - **One import at a time** per server process: a second `POST /v1/import` while one runs
   gets `429` with `Retry-After`. The lock is taken only once the whole body has been
   received into the spill file (written from a worker thread, not the event loop), so a
@@ -1608,7 +1612,7 @@ should ignore fields they don't know); a breaking change would mean `/v2`, serve
 
 | Method | Path | Permission | Description |
 | --- | --- | --- | --- |
-| `POST` | `/v1/spans` | ingest | Ingest a batch of spans (`{"spans": [...]}`). `202` with `accepted` (spans stored), `runs`, `rejected`/`error_message` (spans not stored by [server-side redaction](#server-side-redaction-opt-in) in `reject` mode), and `stripped_attributes` (client-sent `agentflight.import.*` attributes removed; only the [importer](#import) writes them). `503` with `Retry-After` when SQLite is locked by another write |
+| `POST` | `/v1/spans` | ingest | Ingest a batch of spans (`{"spans": [...]}`). `202` with `accepted` (spans stored), `runs`, `rejected`/`error_message` (spans not stored by [server-side redaction](#server-side-redaction-opt-in) in `reject` mode), and `stripped_attributes` (client-sent `agentflight.import.*` attributes removed; only the [importer](#import) writes them). `503` with `Retry-After` when SQLite is locked by another write, or when the batch kept colliding with concurrent batches for the same run (rolled back, nothing stored; rare, since such batches normally wait for each other) |
 | `POST` | `/v1/traces` | ingest | [OTLP/HTTP](#otlp-ingest-any-opentelemetry-agent) trace export (protobuf or JSON, optionally gzip) |
 | `GET` | `/v1/runs` | read | List runs, newest first, with token/cost/error totals. Paging: `limit` (1-500, default 50), `offset`. Filters (all must match): `status` (`running`, `ok`, `error`, `unknown`, `abandoned`), `name` (case-insensitive substring), `since_ns`/`until_ns` (run start, Unix ns), `has_errors`, `model`, `tool` (exact), `meta=key:value` (string metadata values, exact; up to 5), `parent_run_id` (the runs that run started), `has_parent` (`true`: only sub-agent runs, `false`: only top-level runs) |
 | `GET` | `/v1/runs/{run_id}` | read | One run with its events ordered by start time. Every event with payloads by default (what replay uses). `events_limit` (1-1000) and `events_offset` page the events; `payloads=false` leaves recorded payloads (messages, outputs, args, stack traces) out and lists them in each event's `omitted` |
@@ -1623,6 +1627,22 @@ should ignore fields they don't know); a breaking change would mean `/v2`, serve
 | `GET` | `/ready` | none | Readiness (database reachable and migrated); 503 otherwise |
 
 Interactive docs at `/docs` when the server is running.
+
+#### What the SDK does with a `503`
+
+The Python SDK's exporter treats a `503` like every failure that may clear up (any `5xx`,
+`408`, `425`, `429`, a timeout or connection error). It doesn't read `Retry-After` and
+doesn't retry within the export:
+
+- **With a spool** (`spool_dir` / `AGENTFLIGHT_SPOOL_DIR`, needs `batch=True`): the spans
+  are written to the spool and sent again, oldest first, at the start of every later
+  export, within the spool's size and age caps ([On-disk spool](#on-disk-spool-opt-in)).
+- **Without a spool: the batch is dropped.** It is not kept in memory and not sent again
+  by the next export; OpenTelemetry's batch processor has already taken it off its queue
+  and doesn't retry a failed export. Each export that loses spans logs one warning on the
+  `agentflight.exporter` logger, `agentflight: failed to export N of M spans: HTTP 503
+  from <url>`. Those spans are not counted in `dropped_spans()` or the run span's
+  `agentflight.run.dropped_spans`, which count only spans dropped from a full queue.
 
 **Clients without the SDK:** a hook or script that posts JSON to `/v1/spans` directly is
 fine, but it has **no local spool**: events it sends while the server is down (connection

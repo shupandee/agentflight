@@ -43,7 +43,7 @@ from typing import IO, Any
 
 from pydantic import ValidationError
 from sqlalchemy import delete, func, insert, select
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from agentflight import attributes as A
@@ -904,7 +904,12 @@ class _Writer:
             session.rollback()
             orig = getattr(exc, "orig", None) or exc
             outcome.status = FAILED
-            outcome.reason = f"the database refused it ({type(orig).__name__}); rolled back"
+            outcome.reason = (
+                f"the database refused it ({type(orig).__name__}); rolled back, nothing of "
+                "this run was written, so it can be imported again: retry the import"
+            )
+            if isinstance(exc, IntegrityError):
+                outcome.reason += " (a concurrent write may have stored the same run or span)"
             return job.atomic
         outcome.status = status
         return False

@@ -16,7 +16,7 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import Engine, select
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import IntegrityError, OperationalError
 
 import agentflight
 from agentflight import attributes as A
@@ -879,6 +879,34 @@ def test_import_abandoned_run_uses_recomputed_values_and_reports_diff(
             other.dispose()
 
 
+def test_import_unique_key_failure_says_to_retry(
+    engine: Engine, source: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A unique-key error (e.g. an ingest storing the same run meanwhile) fails only that
+    run, rolled back, and the reason says it can be imported again."""
+    data = family(source)
+    real = service.recompute_totals
+
+    def colliding(session: Any, ids: list[str]) -> None:
+        if C_RUN in ids:
+            raise IntegrityError("INSERT INTO runs", {}, Exception("UNIQUE constraint failed"))
+        real(session, ids)
+
+    monkeypatch.setattr(service, "recompute_totals", colliding)
+    report = do_import(engine, data)
+    assert report.runs[1].status == importer.FAILED
+    assert report.runs[1].reason == (
+        "the database refused it (Exception); rolled back, nothing of this run was written, "
+        "so it can be imported again: retry the import (a concurrent write may have stored "
+        "the same run or span)"
+    )
+    assert run_ids(engine) == {P_RUN, R_RUN}
+    monkeypatch.setattr(service, "recompute_totals", real)
+    again = do_import(engine, data)  # the retry imports it
+    assert again.runs[1].status == importer.IMPORTED
+    assert run_ids(engine) == {P_RUN, C_RUN, R_RUN}
+
+
 def test_import_one_transaction_per_run(
     engine: Engine, source: Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -897,7 +925,9 @@ def test_import_one_transaction_per_run(
         C_RUN: importer.FAILED,
         R_RUN: importer.IMPORTED,
     }
-    assert "database refused it" in str(report.runs[1].reason)
+    reason = str(report.runs[1].reason)
+    assert reason.startswith("the database refused it (Exception); rolled back")
+    assert "retry the import" in reason and "concurrent write" not in reason
     assert run_ids(engine) == {P_RUN, R_RUN}
     with session_factory(engine)() as session:
         assert session.scalar(select(Event.run_id).where(Event.run_id == C_RUN)) is None
