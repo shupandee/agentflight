@@ -4,7 +4,7 @@ All notable changes to AgentFlight. The HTTP API is versioned by its `/v1` prefi
 "HTTP API versioning" under 0.1.0); every change that can break a client is listed under
 **Behaviour changes**.
 
-## 0.5.0 (unreleased)
+## 0.5.0 (2026-12-01)
 
 The Agents view, and cached-input token counts. **Database migration `0006`** (run
 `agentflight-server migrate`; the Compose setup applies it on start). No change to the
