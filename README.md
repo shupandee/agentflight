@@ -541,8 +541,9 @@ exporter or a Collector) are read exactly as on `POST /v1/spans`; `gen_ai.*` att
 not applied to them. Re-sending a batch is idempotent (spans are upserted by span id and
 totals recomputed in SQL), so exporter and Collector retries can't double-count.
 Exporters in several processes sending the same trace at once are fine too: batches for
-the same run take turns (on Postgres a row lock on the run, on SQLite the write lock), so
-every span is stored and the totals count each one once.
+the same run are safe: on Postgres they take turns (a row lock on the run); on SQLite a
+batch that loses the race to store a new run or span is rolled back and redone. Every span
+is stored and the totals count each one once.
 
 **Responses** follow the OTLP/HTTP spec, encoded like the request (protobuf or JSON):
 

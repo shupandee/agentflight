@@ -10,6 +10,7 @@ from __future__ import annotations
 import os
 import secrets
 import threading
+import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
@@ -152,6 +153,143 @@ def test_concurrent_resends_of_the_same_spans_of_a_stored_run(shared_engine: Eng
                 THREADS,
             )
             assert (run.tokens_in, run.tokens_cache_read) == (100 * THREADS, 40 * THREADS)
+
+
+def _span(trace: str, span_id: str, kind: str, start: int, root: str) -> SpanIn:
+    attrs: dict[str, Any] = {"agentflight.kind": kind}
+    if kind == "llm":
+        attrs.update(_llm_span(trace, root, 0, 0)["attributes"])
+    return SpanIn(
+        trace_id=trace,
+        span_id=span_id,
+        parent_span_id=None if kind == "run" else root,
+        name=kind,
+        start_time_ns=start,
+        end_time_ns=start + 5,
+        status="ok",
+        attributes=attrs,
+    )
+
+
+def _b_reads_then_a_commits(
+    engine: Engine, a: list[SpanIn], b: list[SpanIn], monkeypatch: pytest.MonkeyPatch
+) -> dict[str, int]:
+    """Batch B reads, then waits (at the clock read that follows the reads) while batch A is
+    ingested and committed; then B writes. Returns how many times each batch ran."""
+    sessions = session_factory(engine)
+    b_read, a_done = threading.Event(), threading.Event()
+    runs = {"A": 0, "B": 0}
+    real = time.time_ns
+
+    class Clock:
+        @staticmethod
+        def time_ns() -> int:
+            name = threading.current_thread().name
+            runs[name] += 1
+            if name == "B" and runs["B"] == 1:
+                b_read.set()
+                assert a_done.wait(10)
+            return real()
+
+    monkeypatch.setattr(service, "time", Clock())
+    results: dict[str, Any] = {}
+
+    def ingest(name: str, batch: list[SpanIn]) -> None:
+        try:
+            with sessions() as session:
+                results[name] = service.ingest_spans(session, batch)
+        except BaseException as exc:
+            results[name] = exc
+        finally:
+            if name == "A":
+                a_done.set()
+
+    tb = threading.Thread(target=ingest, args=("B", b), name="B")
+    tb.start()
+    assert b_read.wait(10)
+    ta = threading.Thread(target=ingest, args=("A", a), name="A")
+    ta.start()
+    ta.join(20)
+    tb.join(20)
+    trace = b[0].trace_id
+    assert results == {"A": [trace], "B": [trace]}, results
+    return runs
+
+
+sqlite_only = pytest.mark.skipif(
+    bool(os.environ.get("AGENTFLIGHT_TEST_DATABASE_URL", "").startswith("postgresql")),
+    reason="Postgres locks the batch's runs before reading, so B can't read stale rows",
+)
+
+
+@sqlite_only
+def test_a_batch_that_read_stale_rows_keeps_the_other_batchs_spans_and_start(
+    shared_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SQLite reads without the write lock: B reads the run, A stores the run span (start
+    100) and a span, then B stores a different span. Totals are recomputed in SQL inside
+    B's write transaction, so they count A's spans; the run's start is A's run span's,
+    not the start B read."""
+    trace, root = secrets.token_hex(16), secrets.token_hex(8)
+    with session_factory(shared_engine)() as session:
+        service.ingest_spans(session, [_span(trace, secrets.token_hex(8), "llm", 200, root)])
+    a = [_span(trace, root, "run", 100, root), _span(trace, secrets.token_hex(8), "llm", 300, root)]
+    b = [_span(trace, secrets.token_hex(8), "llm", 150, root)]
+    assert _b_reads_then_a_commits(shared_engine, a, b, monkeypatch) == {"A": 1, "B": 1}
+    with session_factory(shared_engine)() as session:
+        run = session.get(Run, trace)
+        assert run is not None
+        assert (run.event_count, run.llm_calls) == (4, 3)
+        assert (run.tokens_in, run.tokens_out) == (300, 30)
+        assert (run.tokens_cache_read, run.tokens_cache_write) == (120, 15)
+        assert (run.root_span_id, run.status, run.start_time_ns) == (root, "ok", 100)
+
+
+@sqlite_only
+def test_a_batch_that_lost_the_insert_of_a_span_is_redone(
+    shared_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    trace, root = secrets.token_hex(16), secrets.token_hex(8)
+    with session_factory(shared_engine)() as session:
+        service.ingest_spans(session, [_span(trace, root, "run", 100, root)])
+    shared = secrets.token_hex(8)
+    a = [
+        _span(trace, shared, "llm", 110, root),
+        _span(trace, secrets.token_hex(8), "llm", 120, root),
+    ]
+    b = [
+        _span(trace, shared, "llm", 110, root),
+        _span(trace, secrets.token_hex(8), "llm", 130, root),
+    ]
+    assert _b_reads_then_a_commits(shared_engine, a, b, monkeypatch) == {"A": 1, "B": 2}
+    with session_factory(shared_engine)() as session:
+        run = session.get(Run, trace)
+        assert run is not None
+        assert (run.event_count, run.llm_calls, run.tokens_in, run.tokens_cache_read) == (
+            4,
+            3,
+            300,
+            120,
+        )
+
+
+@sqlite_only
+def test_a_batch_that_lost_the_insert_of_a_new_run_is_redone(
+    shared_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    trace, root = secrets.token_hex(16), secrets.token_hex(8)
+    a = [_span(trace, root, "run", 100, root), _span(trace, secrets.token_hex(8), "llm", 110, root)]
+    b = [_span(trace, root, "run", 100, root), _span(trace, secrets.token_hex(8), "llm", 120, root)]
+    assert _b_reads_then_a_commits(shared_engine, a, b, monkeypatch) == {"A": 1, "B": 2}
+    with session_factory(shared_engine)() as session:
+        run = session.get(Run, trace)
+        assert run is not None
+        assert (run.event_count, run.llm_calls, run.tokens_in, run.start_time_ns) == (
+            3,
+            2,
+            200,
+            100,
+        )
 
 
 def test_concurrent_posts_of_one_new_run_never_5xx(shared_engine: Engine) -> None:

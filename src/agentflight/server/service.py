@@ -198,11 +198,22 @@ def ingest_spans(
     normally (``ok``), as in OpenTelemetry, rather than ``unknown``.
 
     Safe against concurrent batches for the same new run or the same spans (several
-    senders, or exporters in several processes sharing a trace): the batch's runs are
-    created with insert-or-ignore and then locked (row locks on Postgres; on SQLite the
-    insert takes the database write lock), so the events of a run are read, written and
-    totalled by one batch at a time. A batch that still collides with a concurrent write is
-    rolled back and re-run, up to ``INGEST_ATTEMPTS`` times; then :class:`IngestConflict`.
+    senders, or exporters in several processes sharing a trace):
+
+    - Postgres: the batch's runs are created with insert-or-ignore and locked (``SELECT ...
+      FOR UPDATE``, in id order) before their events are read, so batches for the same run
+      take turns.
+    - SQLite: the batch reads without the write lock, as before 0.5.1 (taking it before
+      the reads cost throughput with many senders). A batch that then inserts a run or
+      span a concurrent batch stored first fails with a unique-key error and is redone,
+      reading again. Nothing written depends on a stale read: totals are recomputed in SQL
+      inside the write transaction, which sees every committed batch (SQLite has one
+      writer at a time), and a run's start is lowered with a SQL expression against the
+      stored value.
+
+    A batch that collides with a concurrent write (unique key; on Postgres also a deadlock
+    or serialization failure) is rolled back and re-run, up to ``INGEST_ATTEMPTS`` times;
+    then :class:`IngestConflict`.
     """
     for attempt in range(1, INGEST_ATTEMPTS + 1):
         try:
@@ -240,18 +251,20 @@ def _ingest_once(
     run_ids = list(dict.fromkeys(s.trace_id for s in spans))
     span_ids = list(dict.fromkeys(s.span_id for s in spans))
     locked = sorted(run_ids)
-    _insert_missing_runs(session, locked)
+    # SQLite runs one write transaction at a time: taking its write lock before the reads
+    # (with the insert below) costs throughput with many senders, and an insert that lost
+    # a race just fails and is redone by ingest_spans. Postgres locks the batch's runs.
+    lock_runs = session.get_bind().dialect.name != "sqlite"
+    if lock_runs:
+        _insert_missing_runs(session, locked)
     runs: dict[str, Run] = {}
     for chunk in _chunks(locked):
-        run_query = (
-            select(Run)
-            .where(Run.id.in_(chunk))
-            .order_by(Run.id)
-            .with_for_update()  # no-op on SQLite, which already holds the write lock
-            .execution_options(populate_existing=True)
-        )
+        run_query = select(Run).where(Run.id.in_(chunk)).order_by(Run.id)
+        if lock_runs:
+            run_query = run_query.with_for_update()
+        run_query = run_query.execution_options(populate_existing=True)
         runs.update((r.id, r) for r in session.scalars(run_query))
-    # Read after the runs are locked: a concurrent batch for these runs has committed.
+    # On Postgres, read after the runs are locked: a concurrent batch for them has committed.
     events: dict[tuple[str, str], Event] = {}
     for run_chunk in _chunks(run_ids):
         for span_chunk in _chunks(span_ids):
@@ -263,6 +276,9 @@ def _ingest_once(
             events.update(((e.span_id, e.run_id), e) for e in session.scalars(query))
 
     now = time.time_ns()
+    stored = set(runs)  # rows read from the database (the others are inserted below)
+    rooted: set[str] = set()  # runs whose run span is in this batch
+    earliest: dict[str, int] = {}  # earliest start of the batch's other spans, per run
     for span in spans:
         run = runs.get(span.trace_id)
         if run is None:
@@ -292,8 +308,14 @@ def _ingest_once(
             inferred = span.attributes.get(A.RUN_PARENT_SOURCE) == A.PARENT_INFERRED
             source = A.PARENT_INFERRED if inferred else A.PARENT_EXPLICIT
             run.parent_source = source if parent_run else None
-        elif run.start_time_ns is None or span.start_time_ns < run.start_time_ns:
-            run.start_time_ns = span.start_time_ns
+            rooted.add(run.id)
+        else:
+            if run.start_time_ns is None or span.start_time_ns < run.start_time_ns:
+                run.start_time_ns = span.start_time_ns
+            first = earliest.get(run.id)
+            earliest[run.id] = (
+                span.start_time_ns if first is None else min(first, span.start_time_ns)
+            )
 
         key = (span.span_id, span.trace_id)
         event = events.get(key)
@@ -312,6 +334,14 @@ def _ingest_once(
         event.span_events = [e.model_dump() for e in span.events]
         for column, value in extract_columns(kind, span.attributes).items():
             setattr(event, column, value)
+    start_col = Run.start_time_ns
+    for run_id, start in earliest.items():
+        if run_id in stored and run_id not in rooted:
+            # Against the stored value at write time, not the one read above: on SQLite a
+            # batch reads without the write lock, and a concurrent batch may have moved the
+            # start (its run span) since; writing the value computed here would undo that.
+            later = or_(start_col.is_(None), start_col > start)
+            runs[run_id].start_time_ns = case((later, start), else_=start_col)
     session.flush()
     recompute_totals(session, run_ids)
     session.commit()

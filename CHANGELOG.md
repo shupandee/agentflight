@@ -18,16 +18,24 @@ change to the bundle format or to `/v1` (one more case of an existing `503`).
   Postgres): a `500`, and its spans were lost unless the client retried. The same happened
   to events when concurrent batches carried the same span (a re-sent run span) of a stored
   run. OTLP ingest (`POST /v1/traces`) had the same race and answered `503`, so OTLP
-  exporters retried. Now each batch creates its runs with insert-or-ignore and locks them
-  (a row lock on Postgres, the write lock on SQLite) before reading their events, so
-  batches for the same run take turns and totals (including cache tokens) count every
-  stored span once. A batch that still collides (or hits a Postgres deadlock or
-  serialization failure) is rolled back and re-run, up to 3 times; after that `503` with
-  `Retry-After: 1`, never `500`, and nothing of it is stored. Cost, measured on one
-  machine (`docs/benchmarks/ingest-concurrency-2026-12-01.md`): with 8 clients sending
-  different runs, about 8-11% fewer spans/s on SQLite (p99 about 940 ms instead of 740
-  ms) and about 5% fewer on Postgres; with one client 3-4% fewer, within the spread of the
-  repeats.
+  exporters retried. Now:
+  - **Postgres:** each batch creates its runs with insert-or-ignore and locks them
+    (`SELECT ... FOR UPDATE`, in id order) before reading their events, so batches for
+    the same run take turns.
+  - **SQLite:** a batch reads as before, without the write lock; one that then loses the
+    race to insert a run or span gets the unique-key error, is rolled back and redone.
+    Totals (including cache tokens) are recomputed in SQL inside the write transaction,
+    so they count every committed span. A run's start, lowered by spans other than the
+    run span, is now written as a SQL expression against the stored value: before, a
+    batch that had read the run before a concurrent batch stored its run span wrote back
+    the start it had read (also in 0.4.x and 0.5.0).
+  - A batch that collides (a unique key, or on Postgres a deadlock or serialization
+    failure) is rolled back and re-run, up to 3 times; after that `503` with
+    `Retry-After: 1`, never `500`, and nothing of it is stored. Cost, measured on one
+  machine (`docs/benchmarks/ingest-concurrency-2026-12-01.md`, median of 5): with 8
+  clients sending different runs, 0.7% fewer spans/s on SQLite (within the spread of the
+  repeats) and 6% fewer on Postgres; with one client 2% fewer on SQLite and 5% fewer on
+  Postgres.
 - **An import that the database refuses now says it can be retried:** the reason of a
   `failed` run reads "... rolled back, nothing of this run was written, so it can be
   imported again: retry the import", plus "(a concurrent write may have stored the same
