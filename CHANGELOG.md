@@ -6,8 +6,8 @@ All notable changes to AgentFlight. The HTTP API is versioned by its `/v1` prefi
 
 ## 0.5.1 (unreleased)
 
-A fix for concurrent ingest. No database migration, no change to the bundle format or to
-`/v1` (one more case of an existing `503`).
+A fix for concurrent ingest, and timestamps in the server log. No database migration, no
+change to the bundle format or to `/v1` (one more case of an existing `503`).
 
 **Fixes**
 
@@ -39,6 +39,14 @@ A fix for concurrent ingest. No database migration, no change to the bundle form
   one the batch is dropped (not kept in memory, not re-sent) and one warning is logged per
   export; those spans aren't counted in `dropped_spans()`. The README said the SDK keeps
   the spans to retry, which is true only with a spool.
+
+**Behaviour changes**
+
+- **`agentflight-server serve` log lines start with the local time** (ISO 8601 with
+  milliseconds and UTC offset) on access, uvicorn and AgentFlight lines. A log parser that
+  expects lines to start with the level (`INFO:`) needs to skip the time, or set
+  `AGENTFLIGHT_LOG_TIMESTAMPS=false` for the formats of 0.5.0. Other `agentflight-server`
+  commands (`migrate`, `cleanup`, `export`, `import`) are unchanged.
 
 ## 0.5.0 (2026-12-01)
 

@@ -1192,6 +1192,15 @@ client key in your user environment can't collide with it, see
 [Client and server on one machine](#client-and-server-on-one-machine)), runs `migrate`
 before `serve`, restarts it if it crashes and writes a log file.
 
+**Every line of `agentflight-server serve`'s log starts with the local time** (ISO 8601
+with milliseconds and the UTC offset, e.g. `2026-12-01T13:15:31.847+05:30 INFO:
+127.0.0.1:44668 - "POST /v1/spans HTTP/1.1" 202 Accepted`), on access lines, uvicorn's
+own lines and AgentFlight's warnings, so a client-side timeout can be matched to the
+server's lines. An access line is written when the response starts, not when the request
+arrives. `AGENTFLIGHT_LOG_TIMESTAMPS=false` restores the formats without a time (as
+before 0.5.1). Running uvicorn yourself (`uvicorn agentflight.server.main:app`) keeps
+uvicorn's formats; pass `--log-config` for timestamps there.
+
 ## Authentication
 
 The server **requires an API key by default** and refuses to start without one.
