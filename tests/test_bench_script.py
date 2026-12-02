@@ -92,3 +92,21 @@ def test_diff_ingest_benchmark_runs(tmp_path: Path) -> None:
     assert len(row["baseline_ms"]) == len(row["under_diff_ms"]) == 20
     assert len(row["diff_ms"]) >= 2 and set(row["diff_codes"]) == {200}
     assert len(row["self_diff_ms"]) == 5
+
+
+def test_ingest_concurrency_benchmark_runs(tmp_path: Path) -> None:
+    out = tmp_path / "concurrency.json"
+    proc = subprocess.run(
+        [sys.executable, "scripts/bench_ingest_concurrency.py", "--quick", "--json", str(out)],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "(one machine)" in proc.stdout and "8 clients, same run" in proc.stdout
+    (row,) = json.loads(out.read_text())["rows"]
+    (run,) = row["runs"]
+    assert [p["requests"] for p in run["phases"]] == [40, 40, 40]
+    assert all(p["codes"] == {"202": 40} for p in run["phases"])
+    assert run["phases"][2]["runs_with_wrong_event_count"] == 0

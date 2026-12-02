@@ -101,6 +101,24 @@ def test_failed_export_is_spooled_and_sent_on_the_next_export(server: Server, sp
     assert spool.dropped == 0
 
 
+def test_without_a_spool_a_503_batch_is_dropped_and_logged(
+    server: Server, caplog: pytest.LogCaptureFixture
+) -> None:
+    """What the README says: no retry within the export, nothing kept in memory for the
+    next one, one warning naming the count; not a queue drop."""
+    exporter = server.exporter(None)
+    server.status = 503
+    with caplog.at_level("WARNING", logger="agentflight.exporter"):
+        assert exporter.export(spans("a", "b")) is SpanExportResult.FAILURE
+    assert server.requests == 1
+    assert [r.name for r in caplog.records] == ["agentflight.exporter"]
+    assert "failed to export 2 of 2 spans: HTTP 503 from" in caplog.text
+    assert "spooled" not in caplog.text
+    server.status = 202
+    assert exporter.export(spans("c")) is SpanExportResult.SUCCESS
+    assert server.names == ["c"]  # a and b are gone
+
+
 def test_spooled_batches_are_replayed_oldest_first(server: Server, spool: Spool) -> None:
     exporter = server.exporter(spool)
     server.status = 503

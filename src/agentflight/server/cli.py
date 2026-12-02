@@ -388,7 +388,15 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "serve":
         import uvicorn
 
-        uvicorn.run("agentflight.server.main:app", host=args.host, port=args.port)
+        from agentflight.server import logs
+
+        logs.configure_root()
+        uvicorn.run(
+            "agentflight.server.main:app",
+            host=args.host,
+            port=args.port,
+            log_config=logs.uvicorn_log_config(),
+        )
         return 0
 
     if args.command == "migrate":

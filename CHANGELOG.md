@@ -4,6 +4,58 @@ All notable changes to AgentFlight. The HTTP API is versioned by its `/v1` prefi
 "HTTP API versioning" under 0.1.0); every change that can break a client is listed under
 **Behaviour changes**.
 
+## 0.5.1 (2026-12-01)
+
+A fix for concurrent ingest, and timestamps in the server log. No database migration, no
+change to the bundle format or to `/v1` (one more case of an existing `503`).
+
+**Fixes**
+
+- **Concurrent first batches of a new run no longer fail with `500`** (in 0.4.x and 0.5.0).
+  `POST /v1/spans` read the batch's runs and events, then inserted the missing ones, so two
+  batches for a run that didn't exist yet both inserted it and the second failed with a
+  unique-key error (`UNIQUE constraint failed: runs.id` on SQLite, `UniqueViolation` on
+  Postgres): a `500`, and its spans were lost unless the client retried. The same happened
+  to events when concurrent batches carried the same span (a re-sent run span) of a stored
+  run. OTLP ingest (`POST /v1/traces`) had the same race and answered `503`, so OTLP
+  exporters retried. Now:
+  - **Postgres:** each batch creates its runs with insert-or-ignore and locks them
+    (`SELECT ... FOR UPDATE`, in id order) before reading their events, so batches for
+    the same run take turns.
+  - **SQLite:** a batch reads as before, without the write lock; one that then loses the
+    race to insert a run or span gets the unique-key error, is rolled back and redone.
+    Totals (including cache tokens) are recomputed in SQL inside the write transaction,
+    so they count every committed span. A run's start, lowered by spans other than the
+    run span, is now written as a SQL expression against the stored value: before, a
+    batch that had read the run before a concurrent batch stored its run span wrote back
+    the start it had read (also in 0.4.x and 0.5.0).
+  - A batch that collides (a unique key, or on Postgres a deadlock or serialization
+    failure) is rolled back and re-run, up to 3 times; after that `503` with
+    `Retry-After: 1`, never `500`, and nothing of it is stored. Cost, measured on one
+  machine (`docs/benchmarks/ingest-concurrency-2026-12-01.md`, median of 5): with 8
+  clients sending different runs, 0.7% fewer spans/s on SQLite (within the spread of the
+  repeats) and 6% fewer on Postgres; with one client 2% fewer on SQLite and 5% fewer on
+  Postgres.
+- **An import that the database refuses now says it can be retried:** the reason of a
+  `failed` run reads "... rolled back, nothing of this run was written, so it can be
+  imported again: retry the import", plus "(a concurrent write may have stored the same
+  run or span)" for a unique-key error.
+
+**Documentation**
+
+- What the SDK does with a `503`: with a spool the spans are spooled and re-sent; without
+  one the batch is dropped (not kept in memory, not re-sent) and one warning is logged per
+  export; those spans aren't counted in `dropped_spans()`. The README said the SDK keeps
+  the spans to retry, which is true only with a spool.
+
+**Behaviour changes**
+
+- **`agentflight-server serve` log lines start with the local time** (ISO 8601 with
+  milliseconds and UTC offset) on access, uvicorn and AgentFlight lines. A log parser that
+  expects lines to start with the level (`INFO:`) needs to skip the time, or set
+  `AGENTFLIGHT_LOG_TIMESTAMPS=false` for the formats of 0.5.0. Other `agentflight-server`
+  commands (`migrate`, `cleanup`, `export`, `import`) are unchanged.
+
 ## 0.5.0 (2026-12-01)
 
 The Agents view, and cached-input token counts. **Database migration `0006`** (run

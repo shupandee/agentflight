@@ -40,6 +40,7 @@ from agentflight.server.settings import Permission, Settings
 from agentflight.server.viewer import install_viewer
 
 DATABASE_LOCKED_RETRY_AFTER = "2"  # seconds
+INGEST_CONFLICT_RETRY_AFTER = "1"  # seconds
 IMPORT_BUSY_RETRY_AFTER = "5"  # seconds
 SPOOL_WRITE_BATCH = 1024 * 1024  # bytes of an import body per spill-file write
 
@@ -197,6 +198,20 @@ def create_app(engine: Engine | None = None, settings: Settings | None = None) -
             headers={"Retry-After": DATABASE_LOCKED_RETRY_AFTER},
         )
 
+    @app.exception_handler(service.IngestConflict)
+    async def ingest_conflict(request: Request, exc: service.IngestConflict) -> Response:
+        # Concurrent batches for the same new run or spans normally just wait for each
+        # other (see service.ingest_spans); one that kept colliding was rolled back whole,
+        # so it is retryable: 503 with Retry-After, which the SDK spools and retries.
+        logging.getLogger("agentflight").warning(
+            "%s %s: %s; answered 503", request.method, request.url.path, exc
+        )
+        return JSONResponse(
+            {"detail": "concurrent writes to the same run; nothing stored, retry later"},
+            status_code=503,
+            headers={"Retry-After": INGEST_CONFLICT_RETRY_AFTER},
+        )
+
     app.add_middleware(BodySizeLimit, max_bytes=settings.max_body_bytes)
     app.state.engine = engine or make_engine()
     app.state.sessions = session_factory(app.state.engine)
@@ -295,8 +310,9 @@ def create_app(engine: Engine | None = None, settings: Settings | None = None) -
             converted = await run_in_threadpool(store_otlp, bytes(body), fmt, encoding)
         except otlp.OTLPError as exc:
             return error(exc.status, exc.code, exc.message)
-        except (OperationalError, InterfaceError, IntegrityError):
-            # Transient (database down, or a concurrent insert of the same run): retryable.
+        except (OperationalError, InterfaceError, IntegrityError, service.IngestConflict):
+            # Transient (database down or locked, or a batch that kept colliding with
+            # concurrent writes of the same run and was rolled back): retryable.
             logging.getLogger("agentflight").warning("OTLP ingest failed", exc_info=True)
             return error(
                 503, otlp.UNAVAILABLE, "database unavailable, retry later", {"Retry-After": "5"}
