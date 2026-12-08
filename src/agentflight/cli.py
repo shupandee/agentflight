@@ -3,11 +3,14 @@
     agentflight diff BASE HEAD [--endpoint URL] [--api-key KEY] [--json] [--no-payloads]
                                [--strict] [--local] [--retries N]
 
-BASE and HEAD are run ids on an AgentFlight server or run documents saved with
-``Recording.save`` (or ``GET /v1/runs/{id}``). Two run ids are compared by the server
+BASE and HEAD are run ids on an AgentFlight server, run documents saved with
+``Recording.save`` (or ``GET /v1/runs/{id}``), or exported bundles (``*.afb.jsonl``, from
+``agentflight-server export``). Two run ids are compared by the server
 (``GET /v1/runs/{a}/diff/{b}``, read permission, the server's diff limits). With
 ``--local``, or when either argument is a file, the runs are loaded here (run ids with
-``GET /v1/runs/{id}``) and compared on this machine with the library's limits.
+``GET /v1/runs/{id}``) and compared on this machine with the library's limits. A bundle is
+read and checked from disk, with no server or database; one that holds several runs is
+addressed as ``bundle.afb.jsonl#RUN_ID``.
 
 A busy server (429) is retried up to ``--retries`` times (default 3), waiting what its
 ``Retry-After`` says, at most 10 seconds each time.
@@ -31,6 +34,7 @@ from typing import Any
 
 import httpx
 
+from agentflight.bundle_runs import BundleFileError, is_bundle, load_run, split_selector
 from agentflight.diff import DEFAULT_MAX_CHARS, DiffOptions, DiffTooLarge, diff_runs
 
 DEFAULT_ENDPOINT = "http://localhost:8000"
@@ -113,7 +117,19 @@ def _is_file(arg: str) -> bool:
     return not _RUN_ID.fullmatch(arg) or Path(arg).is_file()
 
 
+def _load_bundle(path: str, run_id: str | None) -> dict[str, Any]:
+    try:
+        return load_run(path, run_id)
+    except BundleFileError as exc:
+        raise CliError(str(exc)) from exc
+
+
 def _load_file(arg: str) -> dict[str, Any]:
+    path, selector = split_selector(arg)
+    if is_bundle(path):
+        return _load_bundle(path, selector)
+    if selector is not None:
+        raise CliError(f"{arg}: #RUN_ID picks a run from a bundle (*.afb.jsonl); {path} isn't one")
     try:
         doc = json.loads(Path(arg).read_text(encoding="utf-8"))
     except FileNotFoundError as exc:
@@ -240,8 +256,12 @@ def build_parser() -> argparse.ArgumentParser:
         description="Compare two runs (base → head). Exit 0 same, 1 different, 3 not "
         "comparable (1 with --strict), 2 on errors.",
     )
-    d.add_argument("base", help="base run: run id, or a saved run JSON file")
-    d.add_argument("head", help="head run: run id, or a saved run JSON file")
+    d.add_argument(
+        "base",
+        help="base run: run id, a saved run JSON file, or an exported bundle "
+        "(*.afb.jsonl; PATH#RUN_ID for one run of several)",
+    )
+    d.add_argument("head", help="head run: same forms as base")
     d.add_argument(
         "--endpoint",
         default=os.environ.get("AGENTFLIGHT_ENDPOINT", DEFAULT_ENDPOINT),
