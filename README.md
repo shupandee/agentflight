@@ -122,6 +122,49 @@ server keeps recording while a large run is read (an export, a big run page).
 instead, where every write waits for readers, up to SQLite's 5 s busy timeout, then fails
 (measured: [docs/benchmarks/export-ingest-2026-11-29.md](docs/benchmarks/export-ingest-2026-11-29.md)).
 
+## Diff two runs offline
+
+Export two runs as [bundles](#export) (portable JSONL), copy the files anywhere, import
+them into a fresh SQLite database and compare them there, with no access to the server
+that recorded them:
+
+```bash
+# where the runs were recorded (the CLI reads AGENTFLIGHT_DATABASE_URL, or pass --url)
+agentflight-server export BASE_RUN_ID -o base.afb.jsonl
+agentflight-server export HEAD_RUN_ID -o head.afb.jsonl
+
+# on another machine, with the two files
+export AGENTFLIGHT_DATABASE_URL=sqlite:///./offline.db
+agentflight-server migrate
+agentflight-server import base.afb.jsonl
+agentflight-server import head.afb.jsonl
+agentflight-server serve --port 8001 &    # agentflight diff reads runs from a server
+export AGENTFLIGHT_ENDPOINT=http://127.0.0.1:8001   # and AGENTFLIGHT_API_KEY, as in the Quickstart
+agentflight diff BASE_RUN_ID HEAD_RUN_ID   # or open /ui/diff?base=...&head=...
+```
+
+For the two runs of `examples/toy_agent.py` (Delhi, then Atlantis), the diff prints:
+
+```text
+83d8d8026284dc57abc0176d978b65f2 → 9f0151bc4840540205c5a2c42c0d511d: different (5 changed, 1 added, 0 removed, 0 not comparable, 2 same)
+  run event_count: 7 → 8
+  run errors: 0 → 1
+  run error_events: 0 → 2
+  run metadata: differs
+  changed        llm llm:fake-model-1: agentflight.llm.messages (differs), agentflight.llm.response (differs)
+  changed        decision decision:call_tool: agentflight.decision.choice (differs)
+  changed        tool tool:get_weather: status (differs), status_message (added), agentflight.error.type (added), agentflight.error.message (added), failure_id (differs), agentflight.tool.args (differs), agentflight.tool.result (removed), span_events.names (differs)
+  added          error error:LookupError
+  changed        llm llm:fake-model-1: agentflight.llm.messages (differs), agentflight.llm.response (differs)
+  changed        decision decision:finish: agentflight.decision.choice (differs)
+```
+
+and exits 1 (0 when the runs are the same; see [Comparing runs](#comparing-runs)). Run
+ids are kept on import, so the same ids work on both machines. Each run line in a bundle
+carries a `content_sha256` that is the same whether the run is stored in SQLite or
+Postgres, so a run exported again after the move hashes the same as the original.
+Importing the same bundle twice reports `unchanged`.
+
 ## Viewer
 
 The server includes a read-only viewer at `/ui`:
