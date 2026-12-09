@@ -124,26 +124,19 @@ instead, where every write waits for readers, up to SQLite's 5 s busy timeout, t
 
 ## Diff two runs offline
 
-Export two runs as [bundles](#export) (portable JSONL), copy the files anywhere, import
-them into a fresh SQLite database and compare them there, with no access to the server
-that recorded them:
+Export two runs as [bundles](#export) (portable JSONL), copy the files anywhere, and diff
+the files. No server or database is needed on the machine that compares them:
 
 ```bash
 # where the runs were recorded (the CLI reads AGENTFLIGHT_DATABASE_URL, or pass --url)
 agentflight-server export BASE_RUN_ID -o base.afb.jsonl
 agentflight-server export HEAD_RUN_ID -o head.afb.jsonl
 
-# on another machine, with the two files
-export AGENTFLIGHT_DATABASE_URL=sqlite:///./offline.db
-agentflight-server migrate
-agentflight-server import base.afb.jsonl
-agentflight-server import head.afb.jsonl
-agentflight-server serve --port 8001 &    # agentflight diff reads runs from a server
-export AGENTFLIGHT_ENDPOINT=http://127.0.0.1:8001   # and AGENTFLIGHT_API_KEY, as in the Quickstart
-agentflight diff BASE_RUN_ID HEAD_RUN_ID   # or open /ui/diff?base=...&head=...
+# anywhere else, with the two files (pip install agentflight-sdk)
+agentflight diff base.afb.jsonl head.afb.jsonl
 ```
 
-For the two runs of `examples/toy_agent.py` (Delhi, then Atlantis), the diff prints:
+For the two runs of `examples/toy_agent.py` (Delhi, then Atlantis), that prints:
 
 ```text
 83d8d8026284dc57abc0176d978b65f2 → 9f0151bc4840540205c5a2c42c0d511d: different (5 changed, 1 added, 0 removed, 0 not comparable, 2 same)
@@ -159,9 +152,41 @@ For the two runs of `examples/toy_agent.py` (Delhi, then Atlantis), the diff pri
   changed        decision decision:finish: agentflight.decision.choice (differs)
 ```
 
-and exits 1 (0 when the runs are the same; see [Comparing runs](#comparing-runs)). Run
-ids are kept on import, so the same ids work on both machines. Each run line in a bundle
-carries a `content_sha256` that is the same whether the run is stored in SQLite or
+and exits 1 (0 when the runs are the same, 3 when values were redacted and couldn't be
+compared, 2 on an error; see
+[Comparing runs](#comparing-runs)). The output and exit code are those of diffing the same
+two runs on the server, and `--json`, `--no-payloads` and `--strict` work as there.
+
+- **Several runs in one file:** a bundle exported with more than one run id needs the run
+  named, as `bundle.afb.jsonl#RUN_ID`, and the same file can be both sides:
+  `agentflight diff all.afb.jsonl#BASE_RUN_ID all.afb.jsonl#HEAD_RUN_ID`. Without it the
+  error lists the run ids in the file.
+- **The file is checked first:** the format, `schema_version` (a newer one is refused),
+  every run's `content_sha256` and the file's `sha256`, so a truncated or corrupted bundle
+  is an error (exit 2), not a diff. The checksums don't detect tampering (bundles aren't
+  signed). `.afb.jsonl.gz` works too.
+- **Limits:** the file is read into memory, up to 1 GiB decompressed, and the library's
+  diff limits apply (`--local` in [Comparing runs](#comparing-runs)).
+- **A bundle can be mixed with a stored run:** `agentflight diff base.afb.jsonl HEAD_RUN_ID`
+  fetches the second run from the server (`AGENTFLIGHT_ENDPOINT`, `AGENTFLIGHT_API_KEY`).
+- **A run that was still `running` when exported stays `running`:** a server shows it as
+  `abandoned` once it has gone quiet, which needs its clock.
+
+**Another way: import into a database.** To use the viewer (`/ui/diff?base=...&head=...`)
+or the server's API on the files, import them into a fresh SQLite database and serve it:
+
+```bash
+export AGENTFLIGHT_DATABASE_URL=sqlite:///./offline.db
+agentflight-server migrate
+agentflight-server import base.afb.jsonl
+agentflight-server import head.afb.jsonl
+agentflight-server serve --port 8001 &    # agentflight diff reads runs from a server
+export AGENTFLIGHT_ENDPOINT=http://127.0.0.1:8001   # and AGENTFLIGHT_API_KEY, as in the Quickstart
+agentflight diff BASE_RUN_ID HEAD_RUN_ID
+```
+
+Run ids are kept on import, so the same ids work on both machines. Each run line in a
+bundle carries a `content_sha256` that is the same whether the run is stored in SQLite or
 Postgres, so a run exported again after the move hashes the same as the original.
 Importing the same bundle twice reports `unchanged`.
 
@@ -782,6 +807,7 @@ From a shell:
 ```bash
 agentflight diff BASE HEAD             # run ids on the server (AGENTFLIGHT_ENDPOINT, AGENTFLIGHT_API_KEY)
 agentflight diff base.json head.json   # runs saved with Recording.save, no server needed
+agentflight diff base.afb.jsonl head.afb.jsonl   # exported bundles, no server needed
 agentflight diff --json --strict BASE HEAD
 ```
 

@@ -4,6 +4,20 @@ All notable changes to AgentFlight. The HTTP API is versioned by its `/v1` prefi
 "HTTP API versioning" under 0.1.0); every change that can break a client is listed under
 **Behaviour changes**.
 
+## Unreleased
+
+**Features**
+
+- **`agentflight diff` takes exported bundle files.** `agentflight diff base.afb.jsonl
+  head.afb.jsonl` diffs two runs from `agentflight-server export` files with no server or
+  database, and prints the same output and exit codes as a server diff of the same runs
+  (`--json`, `--no-payloads` and `--strict` work as before). A bundle is recognised by its
+  name (`*.afb.jsonl`, `.gz`) or its content, is checked as `import` checks it (format,
+  `schema_version`, `content_sha256`, `sha256`), and can be mixed with a stored run id.
+  A bundle with several runs needs `bundle.afb.jsonl#RUN_ID`; the error lists the ids.
+  No change to the bundle format or to the HTTP API. The README's "Diff two runs offline"
+  shows it.
+
 ## 0.5.1 (2026-12-01)
 
 A fix for concurrent ingest, and timestamps in the server log. No database migration, no
